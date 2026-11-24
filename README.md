@@ -163,7 +163,7 @@ evofence run --adapter codex --goal goal.md --iterations 20
 
 ## 安全边界
 
-Codex 使用 `workspace-write` 沙箱，该沙箱限制写入，但不限制读取主机文件系统（参见 [Codex 沙箱策略](https://github.com/openai/codex/blob/main/codex-rs/protocol/src/protocol.rs)）。OpenCode、Claude Code CLI 和 Pi 都不会由 EvoFence 放进操作系统沙箱。Claude Code 的非交互权限参数不能限制进程访问主机文件；其 headless 模式还可能运行 hooks、MCP servers 或 plugins（参见 [Claude Code 非交互运行](https://code.claude.com/docs/en/headless)）。Pi 使用 JSONL 模式，并关闭持久会话、项目配置批准、自动发现的扩展、skills、提示模板、主题和 `AGENTS.md`/`CLAUDE.md` 发现；CLI 适配器只显式加载 EvoFence 自带的受限工具策略扩展（参见 [Pi CLI](https://github.com/earendil-works/pi/blob/v0.87.1/packages/coding-agent/docs/cli.md)）。这些参数减少项目资源加载，但不能限制 shell 对主机文件的访问（参见 [Pi 安全说明](https://github.com/earendil-works/pi/blob/v0.87.1/packages/coding-agent/docs/security.md)）。OpenCode、Claude Code 和 Pi 需要显式传入 `--allow-unisolated-agent`：
+Codex 使用 `workspace-write` 沙箱，该沙箱限制写入，但不限制读取主机文件系统（参见 [Codex 沙箱策略](https://github.com/openai/codex/blob/main/codex-rs/protocol/src/protocol.rs)）。OpenCode、Claude Code CLI 和 Pi 都不会由 EvoFence 放进操作系统沙箱。Claude Code 的非交互权限参数不能限制进程访问主机文件；其 headless 模式还可能运行 hooks、MCP servers 或 plugins（参见 [Claude Code 非交互运行](https://code.claude.com/docs/en/headless)）。Pi 使用 JSONL 模式，并关闭持久会话、项目配置批准、自动发现的扩展、skills、提示模板、主题和 `AGENTS.md`/`CLAUDE.md` 发现；CLI 适配器只显式加载 EvoFence 自带的受限工具策略扩展（参见 [Pi CLI](https://github.com/earendil-works/pi/blob/v0.99.2/packages/coding-agent/docs/cli.md)）。这些参数减少项目资源加载，但不能限制 shell 对主机文件的访问（参见 [Pi 安全说明](https://github.com/earendil-works/pi/blob/v0.99.2/packages/coding-agent/docs/security.md)）。OpenCode、Claude Code 和 Pi 需要显式传入 `--allow-unisolated-agent`：
 
 ```sh
 evofence run --adapter opencode --allow-unisolated-agent --goal goal.md
@@ -239,26 +239,27 @@ evofence report reports/evolution.xml --format junit
 
 ### Agent 插件与扩展
 
-仓库包含面向 Codex、Claude Code、OpenCode、Pi 与 DeepSeek Harness 的原生集成。Codex 和 Claude 插件提供显式触发的运行入口；OpenCode、Pi 和 Cordis 目前只读查看 ledger。所有会启动演化的入口仍由 EvoFence CLI 检查契约、预算和证据门禁。
+仓库包含面向 Codex、Claude Code、OpenCode、Pi 与 DeepSeek Harness 的原生集成。Codex 和 Claude 插件提供显式触发的运行入口；OpenCode 和 Pi 的 CLI 插件只读查看 ledger；DeepSeek Harness 插件绑定已有原生会话。所有会启动演化的入口仍由 EvoFence CLI 检查契约、预算和证据门禁。
 
 - **Codex CLI 与 Codex 桌面端**：按 [`integrations/codex/README.md`](integrations/codex/README.md) 添加仓库 marketplace。技能名为 `$evofence:inspect-ledger` 和 `$evofence:run-evolution`。
 - **Claude Code**：按 [`integrations/claude-code/README.md`](integrations/claude-code/README.md) 添加 marketplace；命令为 `/evofence:inspect-ledger` 与 `/evofence:run-evolution`。
 - **OpenCode**：[`integrations/opencode/README.md`](integrations/opencode/README.md) 提供项目级只读工具。
 - **Pi**：[`integrations/pi/README.md`](integrations/pi/README.md) 提供只读 ledger 扩展；CLI 适配器的 `evofence run --adapter pi` 还会加载阶段化工具策略：提案阶段仅选择当前已启用的只读工具，实施阶段保留当前工具集并根据调用反馈调整顺序。详见 [`docs/pi-tool-strategy.md`](docs/pi-tool-strategy.md)。
 
-`inspect` 只验证 ledger 并读取脱敏摘要。`run` 必须由用户明确调用并提供已有目标文件；插件不会自动放宽 `--allow-unisolated-agent` 或 `--allow-readable-holdout` 等边界。OpenCode、Pi 和 Cordis 的只读插件入口与 `evofence run --adapter ...` CLI 适配器是两种独立集成。
+`inspect` 只验证 ledger 并读取脱敏摘要。`run` 必须由用户明确调用并提供已有目标文件；插件不会自动放宽 `--allow-unisolated-agent` 或 `--allow-readable-holdout` 等边界。OpenCode 和 Pi 的只读 CLI 插件入口，以及 DeepSeek Harness 的原生 Cordis 会话绑定入口，都与 `evofence run --adapter ...` CLI 适配器是独立集成。
 
 ### DeepSeek Harness Cordis 插件
 
-仓库提供一个本地 Cordis bundle，可让 DeepSeek Harness 只读查询 EvoFence ledger 完整性和最近运行摘要。它不会启动演化、执行契约命令、接受候选或修改 Git 状态。使用前请在 EvoFence 仓库根目录运行 Harness：
+仓库提供一个面向 DeepSeek Harness（目标版本固定为 `0.2.0-rc.2`）的 Cordis 插件 `evofence-cordis-runtime`（[`integrations/deepseek-harness/README.md`](integrations/deepseek-harness/README.md)）。它基于 `evofence/hosts/dsh` 直接把已有原生 DSH agent/session 绑定到 EvoFence 会话服务，不启动 EvoFence CLI 子进程，也不读取本地 SQLite ledger（历史 0.1.x 的只读 `evofence_verify_ledger` / `evofence_recent_runs` 工具已移除）。构建后可按本地 Cordis bundle 挂载：
 
 ```sh
+npm run build
 dsh plugin --profile web add ./integrations/deepseek-harness
 dsh --profile web --dump-config
 dsh --profile web
 ```
 
-当前包含 `evofence_verify_ledger` 与 `evofence_recent_runs` 两个工具；摘要会省略提示词、评估命令、源码和检查输出。Harness 的 Cordis API 仍处于预览阶段，详见其[工具开发文档](https://deepseek-harness.github.io/deepseek-harness/en/develop/basic/tool)和[插件打包说明](https://deepseek-harness.github.io/deepseek-harness/en/develop/basic/publish)。
+该插件声明依赖 `tools`、`agents`、`sessionProjections` 与运行时组合服务 `evofenceRuntime`（组合契约 `DshComposition` 见 [`src/hosts/dsh/types.ts`](src/hosts/dsh/types.ts)），并注册原生会话控制工具 `evofence_status`、`evofence_continue`、`evofence_pause`、`evofence_resume`、`evofence_reconcile` 与 `evofence_evaluate`；内核策略、预算预留、claim 与独立评估仍留在注入的 runtime ports 中。Harness 的 Cordis API 仍处于预览阶段，详见其[工具开发文档](https://deepseek-harness.github.io/deepseek-harness/en/develop/basic/tool)和[插件打包说明](https://deepseek-harness.github.io/deepseek-harness/en/develop/basic/publish)。
 
 实验清单示例：
 
@@ -307,16 +308,16 @@ npm run build        # tsc：把 src/**/*.ts 编译到 dist/，并生成 .d.ts /
 npm run typecheck    # tsc --noEmit
 npm run src:policy   # 源形态检查：`src/` 下不得有 `.js`，单文件不得超过 350 行
 npm run dep:check    # 检查 src/ 内部依赖图无环
-npm test             # 先 npm run build，再用 Node 内置测试运行器跑 test/**
+npm test             # 先 npm run build，再用 Node 内置测试运行器跑 test/**/*.test.*
 npm run test:e2e     # 先 npm run build，再跑 test-e2e/cli-flow.mjs
 npm run config:doc   # 构建后校验 docs/config.md 与 src/lib/config/schema.ts 一致（不含在 check 内，CI 单列一步）
-npm run check        # typecheck + src:policy + dep:check + test
+npm run check        # typecheck + src:policy + dep:check + check:core-imports + test
 npm pack --dry-run   # 查看发布内容
 ```
 
 源码是 TypeScript（`src/**/*.ts`）。运行时入口与发布产物只有 `dist/`：`package.json` 的 `bin.evofence` 指向 `dist/cli.js`，`exports["."]` 与 `types` 指向 `dist/index.js` / `dist/index.d.ts`。`files` 只发布 `dist/`、`templates/`、`README.md`、`README.en.md`、`CHANGELOG.md`、`LICENSE` 和 `docs/pi-tool-strategy.md`。测试直接从 `dist/**` import（ADR-0004），所以 `npm test` 一定先构建；改完源码请重新 `npm run build`，不要把过期的 `dist/` 结果当成测试结论。
 
-本地与 CI 有一处已知差异：`npm test` 用裸 `node --test`，本地会额外发现 `experiments/capability/check.test.mjs`（约 20 条用例），CI 不会跑，两边用例数不可直接比较。`npm run check:core-imports` 现在是 `check` 与 CI 的一部分：39 条既有 I08 诊断记在 shrink-only 基线里，新增诊断即失败、基线项消失也失败。`npm run check:skips` 断言跳过声明与 runner 实际跳过的用例身份——真实 Pi/DSH 用例在所有 CI 腿上都跳过（原生包未安装），所以绿 CI 不代表宿主覆盖；该检查由 `scripts/verify-ci-environment.mjs --skips` 承载。`npm run check:gate-parity` 保证 CI 步骤与 `npm run check` 不脱钩，并要求两个 workflow 声明超时。
+`npm test` 显式限定为 `node --test "test/**/*.test.*"`，不会在本地拾取被 Git 忽略的 `experiments/capability/check.test.mjs`。`npm run check:core-imports` 现在是 `check` 与 CI 的一部分：39 条既有 I08 诊断记在 shrink-only 基线里，新增诊断即失败、基线项消失也失败。`npm run check:skips` 断言跳过声明与 runner 实际跳过的用例身份——真实 Pi/DSH 用例在所有 CI 腿上都跳过（原生包未安装），所以绿 CI 不代表宿主覆盖；该检查由 `scripts/verify-ci-environment.mjs --skips` 承载。`npm run check:gate-parity` 保证 CI 与 publish 工作流步骤都与检查门禁保持一致，并要求两个 workflow 声明超时。
 
 消费者拿到类型的方式：`import { runEvolution, Ledger } from 'evofence'` 由 `exports["."].types` 解析到 `dist/index.d.ts`；公共 API 就是 `src/index.ts` 重新导出的那些符号（这里不写死数量，避免每次新增导出都漂一次）。`npm pack --dry-run` 可确认 tarball 内只有 dist 形态。
 

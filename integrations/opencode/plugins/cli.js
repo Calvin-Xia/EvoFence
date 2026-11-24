@@ -1,34 +1,108 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 
-const LOCAL_CLI = path.resolve(import.meta.dirname, '../../../dist/cli.js');
-const LOCAL_PACKAGE_ROOT = path.resolve(import.meta.dirname, '../../../node_modules/evofence');
-
-function packageCli(packageRoot) {
+function readPackageMetadata(packageRoot) {
   const packageJson = path.join(packageRoot, 'package.json');
   if (!existsSync(packageJson)) return null;
-  const metadata = JSON.parse(readFileSync(packageJson, 'utf8'));
-  if (metadata.name !== 'evofence') return null;
-  const cli = path.join(packageRoot, 'dist', 'cli.js');
-  return existsSync(cli) ? cli : null;
+  try {
+    const metadata = JSON.parse(readFileSync(packageJson, 'utf8'));
+    return metadata && typeof metadata === 'object' && metadata.name === 'evofence' ? metadata : null;
+  } catch {
+    return null;
+  }
+}
+
+function isWithinDirectory(parentDir, childPath) {
+  const relative = path.relative(path.resolve(parentDir), path.resolve(childPath));
+  return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
+}
+
+function packageCli(packageRoot) {
+  const metadata = readPackageMetadata(packageRoot);
+  if (!metadata) return null;
+  const binTarget = typeof metadata.bin === 'string' ? metadata.bin : metadata.bin?.evofence;
+  const candidates = [binTarget, 'dist/cli.js'].filter((value) => typeof value === 'string' && value.length > 0);
+  for (const relative of candidates) {
+    const cli = path.resolve(packageRoot, relative);
+    if (isWithinDirectory(packageRoot, cli) && existsSync(cli)) return cli;
+  }
+  return null;
+}
+
+function isEvoFenceCheckoutDir(dir) {
+  const metadata = readPackageMetadata(dir);
+  if (!metadata) return false;
+  return path.resolve(dir, 'integrations', 'opencode', 'plugins') === path.resolve(import.meta.dirname);
+}
+
+function resolveFromNodePackage(baseDir) {
+  if (!existsSync(baseDir)) return null;
+  const requireFromBase = createRequire(path.join(baseDir, '__opencode_evofence_probe__.cjs'));
+  for (const specifier of ['evofence/bin', 'evofence']) {
+    try {
+      const resolved = requireFromBase.resolve(specifier);
+      if (!isWithinDirectory(baseDir, resolved)) continue;
+      let current = path.dirname(resolved);
+      while (isWithinDirectory(baseDir, current)) {
+        const metadata = readPackageMetadata(current);
+        if (metadata) {
+          if (specifier === 'evofence/bin' && existsSync(resolved)) return resolved;
+          const cli = packageCli(current);
+          if (cli) return cli;
+          break;
+        }
+        const parent = path.dirname(current);
+        if (parent === current) break;
+        current = parent;
+      }
+    } catch {
+      // Try next export/entry point.
+    }
+  }
+  return null;
+}
+
+function resolvePluginLocalCli() {
+  const pluginParent = path.resolve(import.meta.dirname, '..');
+  const checkoutRoot = path.resolve(import.meta.dirname, '../../..');
+  if (isEvoFenceCheckoutDir(checkoutRoot)) {
+    const checkoutCli = path.join(checkoutRoot, 'dist', 'cli.js');
+    if (existsSync(checkoutCli)) return checkoutCli;
+    const checkoutPkgCli = packageCli(path.join(checkoutRoot, 'node_modules', 'evofence'));
+    if (checkoutPkgCli) return checkoutPkgCli;
+  }
+
+  const targetRoot = path.basename(pluginParent) === '.opencode'
+    ? path.resolve(pluginParent, '..')
+    : pluginParent;
+  const localRoots = [
+    path.join(pluginParent, 'node_modules', 'evofence'),
+    ...(targetRoot !== pluginParent ? [path.join(targetRoot, 'node_modules', 'evofence')] : []),
+  ];
+  for (const root of localRoots) {
+    const cli = packageCli(root);
+    if (cli) return cli;
+  }
+
+  return resolveFromNodePackage(pluginParent)
+    ?? (targetRoot !== pluginParent ? resolveFromNodePackage(targetRoot) : null);
 }
 
 /**
- * Resolution order: explicit `EVOFENCE_CLI_PATH`, this checkout's build, then PATH.
+ * Resolution order: explicit `EVOFENCE_CLI_PATH`, plugin-local/checkout build without escaping
+ * the enclosing project root, then PATH.
  *
- * Audit finding G13: the inspected repository's `node_modules/evofence` is deliberately **not**
- * consulted any more. Resolving a binary out of the repository under inspection meant that loading
- * this plugin executed code from that repository.
+ * Audit finding G13: the inspected repository's `node_modules/evofence` (via `cwd`) and arbitrary
+ * `<target>/dist/cli.js` files are deliberately **not** consulted. Resolving out of `cwd` or
+ * climbing above `<target>` executes code outside the plugin's trust boundary.
  */
 function resolveCliInvocation() {
   const override = process.env.EVOFENCE_CLI_PATH;
   if (override) return { command: process.execPath, prefix: [path.resolve(override)] };
 
-  const localCli = [
-    existsSync(LOCAL_CLI) ? LOCAL_CLI : null,
-    packageCli(LOCAL_PACKAGE_ROOT),
-  ].find(Boolean);
+  const localCli = resolvePluginLocalCli();
   if (localCli) return { command: process.execPath, prefix: [localCli] };
   if (process.platform !== 'win32') return { command: 'evofence', prefix: [] };
 

@@ -64,7 +64,7 @@
     "check:skips": "npm run build && node scripts/verify-ci-environment.mjs --skips",
     "config:doc": "npm run build && node scripts/check-config-doc.mjs",
     "check": "npm run typecheck && npm run src:policy && npm run dep:check && npm run check:core-imports && npm test",
-    "test": "npm run build && node --test",
+    "test": "npm run build && node --test \"test/**/*.test.*\"",
     "test:e2e": "npm run build && node --test test-e2e/cli-flow.mjs"
   },
   "dependencies": {

@@ -148,10 +148,23 @@ export function installPiToolStrategy(pi: PiExtensionHost, {
           await disable('telemetry_unavailable', { logError: false });
           return;
         }
-        const promptEvent = event as { systemPromptOptions?: { sections?: Record<string, string> } } | null | undefined;
+        const promptEvent = event as { systemPromptOptions?: { sections?: Record<string, string> }; systemPrompt?: unknown } | null | undefined;
         const sections = promptEvent?.systemPromptOptions?.sections;
-        if (!sections || typeof sections !== 'object') throw new TypeError('Pi did not expose mutable system prompt sections.');
-        sections.evofence_tool_strategy = controller.guidance;
+        if (sections && typeof sections === 'object' && !Array.isArray(sections)) {
+          const descriptor = Object.getOwnPropertyDescriptor(sections, 'evofence_tool_strategy');
+          const writable = descriptor ? descriptor.writable === true : Object.isExtensible(sections);
+          if (writable) {
+            try {
+              sections.evofence_tool_strategy = controller.guidance;
+              return;
+            } catch {
+              // Fall through to non-mutating systemPrompt degradation.
+            }
+          }
+        }
+        if (typeof promptEvent?.systemPrompt === 'string' && promptEvent.systemPrompt.length > 0 && !promptEvent.systemPrompt.includes(controller.guidance)) {
+          return { systemPrompt: `${promptEvent.systemPrompt}\n\n${controller.guidance}` };
+        }
       } catch {
         await disable('before_agent_start');
       }

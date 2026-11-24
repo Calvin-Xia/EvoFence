@@ -44,8 +44,26 @@ jobs:
       - name: Type-check
         run: npm run typecheck
 
+      - name: Source shape policy
+        run: npm run src:policy
+
       - name: Build dist
         run: npm run build
+
+      - name: Config doc guard
+        run: npm run config:doc
+
+      - name: Acyclic dependency check
+        run: npm run dep:check
+
+      - name: Core imports guard
+        run: npm run check:core-imports
+
+      - name: Skip visibility guard
+        run: npm run check:skips
+
+      - name: Gate parity guard
+        run: npm run check:gate-parity
 
       - name: Verify release metadata
         env:
@@ -60,6 +78,9 @@ jobs:
 
       - name: Test before publishing
         run: npm test
+
+      - name: End-to-end CLI flow before publishing
+        run: npm run test:e2e
 
       - name: Publish prerelease to beta
         if: github.event.release.prerelease

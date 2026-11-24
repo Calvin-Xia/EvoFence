@@ -56,10 +56,17 @@ export interface PiExtensionAPI {
     PiEventResults[K] | Promise<PiEventResults[K]>): () => void;
   appendEntry(customType: string, data: unknown): void;
 }
+export interface PiTokenRates {
+  readonly input: number;
+  readonly output: number;
+  readonly cacheRead?: number;
+  readonly cacheWrite?: number;
+}
 export interface PiUsageEvidence {
   readonly raw: unknown;
   readonly source: Usage['source'];
   readonly evidenceRefs: Usage['evidenceRefs'];
+  readonly rates?: PiTokenRates;
 }
 export interface PiOptions {
   readonly version: string;

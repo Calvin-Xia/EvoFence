@@ -11,7 +11,8 @@ export const PI_VERSION = '0.99.2';
 interface Run {
   readonly authorized: AuthorizedEffect; readonly invocation: string;
   readonly requests: string[]; rows: readonly Usage[]; currentRequest: string | null;
-  started: boolean; ended: boolean; settled: boolean; stopReason: string | null; interrupted: boolean;
+  started: boolean; ended: boolean; settled: boolean; stopReason: string | null;
+  interrupted: boolean; cancelledPrepared: boolean;
 }
 /** Native persistent session only. This adapter owns hooks, never host resources/lifetime. */
 export function bindPiSession(api: PiExtensionAPI, options: PiOptions): HostResult<PiBinding> {
@@ -136,25 +137,47 @@ export function bindPiSession(api: PiExtensionAPI, options: PiOptions): HostResu
   function makeReceipt(run: Run, status: Receipt['status'], error: ErrorEnvelope | null): Receipt {
     const effect = run.authorized.effect;
     return { protocol: effect.protocol, receiptId: `${run.invocation}:receipt`, effectId: effect.effectId,
-      hostInvocationId: run.invocation, binding: effect.binding, status, artifactRefs: [],
-      usage: [invocationUsage(effect.reservationRef!, run.rows, run.requests)],
+      hostInvocationId: status === 'not-executed' ? null : run.invocation, binding: effect.binding, status, artifactRefs: [],
+      usage: status === 'not-executed' ? [] : [invocationUsage(effect.reservationRef!, run.rows, run.requests)],
       observability: [`pi:${options.hostSessionId}:${status}`], error };
   }
   async function invoke(run: Run): Promise<HostResult<Receipt>> {
     const effect = run.authorized.effect;
+    const persistNotExecuted = (): HostResult<Receipt> => {
+      const receipt = makeReceipt(run, 'not-executed', null);
+      if (attached && sessionMatches()) record('receipt', run.authorized, receipt);
+      else {
+        effects.set(effect.effectId, { version: 1, kernelSessionId: options.kernelSessionId,
+          hostSessionId: options.hostSessionId, kind: 'receipt', effect, receipt,
+          requestUsage: run.rows, requestIds: [...run.requests] });
+        byKey.set(effect.idempotencyKey, effect.effectId);
+      }
+      return ok(receipt);
+    };
     try {
       const plan = effect.payload.context as ContextPlan | null;
       if (plan !== null) {
-        const injected = await context({ sessionId: effect.binding.sessionId, plan });
+        let injected: Awaited<ReturnType<HostPort['context']>>;
+        try {
+          injected = await context({ sessionId: effect.binding.sessionId, plan });
+        } catch (error) {
+          if (run.cancelledPrepared) return persistNotExecuted();
+          throw error;
+        }
+        if (run.cancelledPrepared) return persistNotExecuted();
         if (!injected.ok) return injected;
       }
-      const prompt = await options.prompt(run.authorized);
+      let prompt: string;
+      try {
+        prompt = await options.prompt(run.authorized);
+      } catch (error) {
+        if (run.cancelledPrepared) return persistNotExecuted();
+        throw error;
+      }
+      if (run.cancelledPrepared) return persistNotExecuted();
       const gate = sessionGate(effect.binding.sessionId);
       if (!gate.ok) return gate;
-      if (run.interrupted) {
-        const receipt = { ...makeReceipt(run, 'not-executed', null), hostInvocationId: null, usage: [] };
-        record('receipt', run.authorized, receipt); return ok(receipt);
-      }
+      if (run.interrupted) return persistNotExecuted();
       if (!idle || !options.session().isIdle) return err(fail('EFK_HOST_REVISION_CONFLICT', 'Pi became busy while preparing context/prompt'));
       if (effect.deadline <= options.clock.now()) return err(fail('EFK_LEASE_STALE', 'Pi effect expired during prompt preparation'));
       record('dispatch', run.authorized, null); // restart can only reconcile this, never rerun it
@@ -200,10 +223,14 @@ export function bindPiSession(api: PiExtensionAPI, options: PiOptions): HostResu
     const gaps = judgeRequirements(PI_SESSION_CAPABILITIES, requiredCapabilities(effect, authorized.demands ?? []));
     if (gaps.length > 0) return err(capabilityGapError(gaps, 'pi'));
     if (effect.kind !== 'host.agent') return err(fail('EFK_CAPABILITY_UNSUPPORTED', `${effect.kind} belongs to a separate host operation binding`));
+    if (typeof effect.reservationRef !== 'string' || effect.reservationRef.length === 0) {
+      return err(fail('EFK_BUDGET_NOT_AUTHORIZED', 'host.agent is billable and requires a non-empty reservationRef', [effect.effectId]));
+    }
     if (!isIdle()) return err(fail('EFK_HOST_REVISION_CONFLICT', 'Pi session is busy; dispatch only at an external safe point'));
     if (effect.deadline <= options.clock.now()) return err(fail('EFK_LEASE_STALE', 'Pi effect deadline expired before prompt'));
     const run: Run = { authorized, invocation: `pi:${options.hostSessionId}:${effect.effectId}`,
-      requests: [], rows: [], currentRequest: null, started: false, ended: false, settled: false, stopReason: null, interrupted: false };
+      requests: [], rows: [], currentRequest: null, started: false, ended: false, settled: false, stopReason: null,
+      interrupted: false, cancelledPrepared: false };
     active = run;
     const work = invoke(run); pending.set(effect.effectId, work);
     try { return await work; } finally { pending.delete(effect.effectId); }
@@ -225,7 +252,10 @@ export function bindPiSession(api: PiExtensionAPI, options: PiOptions): HostResu
       const run = active;
       const owned = run !== null && request.targetIds.includes(run.authorized.effect.effectId);
       const preparedOnly = owned && !run.started;
-      if (preparedOnly) run.interrupted = true;
+      if (preparedOnly) {
+        run.interrupted = true;
+        run.cancelledPrepared = true;
+      }
       let ack = false;
       if (owned && !preparedOnly) {
         try { await options.session().abort(); ack = attached && sessionMatches() && run.settled && options.session().isIdle; }

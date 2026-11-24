@@ -151,6 +151,7 @@ The following contract keys are **not switchable gates**, so do not treat them a
 | `acceptance.require_claims` | Compatibility-only: retained for 0.4.x contracts; it does not affect decisions, and claims validation always runs. |
 | `capabilities.authority_ceiling` | Validated as `A0`–`A3` (`A4` rejected) but consulted by no decision. |
 | `capabilities.network` / `dependency_install` / `credentials` | Request-path gates keyed by capability name; `test/runner.test.js` requests `network`, so its fixture sets this value to `allow`; actual use not declared in `requested_capabilities` has no detection signal. |
+| `capabilities.shell.mode` | **Removed template key**: omitted from templates since 0.4.2 and has no runtime effect; retained only in `KNOWN_CAPABILITY_KEYS` (`src/types/gate.ts`) for diagnosing legacy contracts. |
 
 By contrast, `capabilities.external_api` **is** a live capability gate: when a proposal requests it through `requested_capabilities`, the controller judges it by this contract value (the template sets `deny`, so the request is denied). An unconfigured capability is always denied.
 
@@ -164,7 +165,7 @@ Each iteration creates a detached worktree from the current accepted generation,
 
 ## Security boundaries
 
-Codex runs with its `workspace-write` sandbox, which restricts writes but not reads from the host file system ([Codex sandbox policy](https://github.com/openai/codex/blob/main/codex-rs/protocol/src/protocol.rs)). EvoFence does not place OpenCode, Claude Code, or Pi in an OS sandbox. Claude Code's headless permission flags do not restrict process access to host files, and headless mode can load configuration that runs hooks, MCP servers, or plugins ([Claude Code headless mode](https://code.claude.com/docs/en/headless)). The Pi adapter uses JSONL mode and disables persistent sessions, project trust, automatic extension discovery, skills, prompt templates, themes, and `AGENTS.md`/`CLAUDE.md` discovery; it explicitly loads only EvoFence's bounded tool-strategy extension ([Pi CLI](https://github.com/earendil-works/pi/blob/v0.87.1/packages/coding-agent/docs/cli.md)). These flags reduce project resource loading but do not restrict shell access to host files ([Pi security](https://github.com/earendil-works/pi/blob/v0.87.1/packages/coding-agent/docs/security.md)). OpenCode, Claude Code, and Pi require `--allow-unisolated-agent`:
+Codex runs with its `workspace-write` sandbox, which restricts writes but not reads from the host file system ([Codex sandbox policy](https://github.com/openai/codex/blob/main/codex-rs/protocol/src/protocol.rs)). EvoFence does not place OpenCode, Claude Code, or Pi in an OS sandbox. Claude Code's headless permission flags do not restrict process access to host files, and headless mode can load configuration that runs hooks, MCP servers, or plugins ([Claude Code headless mode](https://code.claude.com/docs/en/headless)). The Pi adapter uses JSONL mode and disables persistent sessions, project trust, automatic extension discovery, skills, prompt templates, themes, and `AGENTS.md`/`CLAUDE.md` discovery; it explicitly loads only EvoFence's bounded tool-strategy extension ([Pi CLI](https://github.com/earendil-works/pi/blob/v0.99.2/packages/coding-agent/docs/cli.md)). These flags reduce project resource loading but do not restrict shell access to host files ([Pi security](https://github.com/earendil-works/pi/blob/v0.99.2/packages/coding-agent/docs/security.md)). OpenCode, Claude Code, and Pi require `--allow-unisolated-agent`:
 
 ```sh
 evofence run --adapter opencode --allow-unisolated-agent --goal goal.md
@@ -240,26 +241,27 @@ evofence report reports/evolution.xml --format junit
 
 ### Agent plugins and extensions
 
-The repository includes native integrations for Codex, Claude Code, OpenCode, Pi, and DeepSeek Harness. Codex and Claude provide explicitly invoked run commands; OpenCode, Pi, and Cordis currently expose read-only ledger inspection. Every entry point that starts an evolution remains subject to the EvoFence CLI contract, budget, and evidence gates.
+The repository includes native integrations for Codex, Claude Code, OpenCode, Pi, and DeepSeek Harness. Codex and Claude provide explicitly invoked run commands; OpenCode and Pi CLI plugins expose read-only ledger inspection; the DeepSeek Harness plugin binds an existing native session. Every entry point that starts an evolution remains subject to the EvoFence CLI contract, budget, and evidence gates.
 
 - **Codex CLI and Codex desktop**: follow [`integrations/codex/README.md`](integrations/codex/README.md) to add the repository marketplace. Skills are `$evofence:inspect-ledger` and `$evofence:run-evolution`.
 - **Claude Code**: follow [`integrations/claude-code/README.md`](integrations/claude-code/README.md) to add the marketplace; commands are `/evofence:inspect-ledger` and `/evofence:run-evolution`.
 - **OpenCode**: [`integrations/opencode/README.md`](integrations/opencode/README.md) provides project-level read-only tools.
 - **Pi**: [`integrations/pi/README.md`](integrations/pi/README.md) provides a read-only ledger extension. The `evofence run --adapter pi` CLI adapter also loads a phase-aware tool strategy: proposal selects only currently active read-only tools, while implementation keeps the active set and reorders it from call feedback. See [`docs/pi-tool-strategy.md`](docs/pi-tool-strategy.md).
 
-`inspect` verifies the ledger and reads sanitized summaries. `run` must be explicitly invoked by the user with an existing goal file; the plugins do not automatically relax boundaries such as `--allow-unisolated-agent` or `--allow-readable-holdout`. OpenCode, Pi, and Cordis read-only plugin entry points are separate from the `evofence run --adapter ...` CLI adapters.
+`inspect` verifies the ledger and reads sanitized summaries. `run` must be explicitly invoked by the user with an existing goal file; the plugins do not automatically relax boundaries such as `--allow-unisolated-agent` or `--allow-readable-holdout`. OpenCode and Pi read-only CLI plugin entry points, as well as the native DeepSeek Harness Cordis session-binding entry point, are separate from the `evofence run --adapter ...` CLI adapters.
 
 ### DeepSeek Harness Cordis plugin
 
-This repository includes a local Cordis bundle for read-only inspection of EvoFence ledger integrity and recent run summaries. It does not start an evolution run, execute contract commands, accept candidates, or change Git state. Launch Harness from the EvoFence repository root:
+This repository includes the `evofence-cordis-runtime` Cordis plugin for DeepSeek Harness (pinned to `0.2.0-rc.2`; see [`integrations/deepseek-harness/README.md`](integrations/deepseek-harness/README.md)). Built on `evofence/hosts/dsh`, it binds an existing native DSH agent/session to the EvoFence session service without launching an EvoFence CLI subprocess or reading the local SQLite ledger (the legacy 0.1.x read-only `evofence_verify_ledger` and `evofence_recent_runs` tools have been removed). Build the repository first when loading the local bundle:
 
 ```sh
+npm run build
 dsh plugin --profile web add ./integrations/deepseek-harness
 dsh --profile web --dump-config
 dsh --profile web
 ```
 
-The bundle registers `evofence_verify_ledger` and `evofence_recent_runs`. Summaries omit prompts, evaluator commands, source text, and check output. The Cordis API is still pre-stable; see the official [tool tutorial](https://deepseek-harness.github.io/deepseek-harness/en/develop/basic/tool) and [bundle guide](https://deepseek-harness.github.io/deepseek-harness/en/develop/basic/publish).
+The plugin declares `tools`, `agents`, `sessionProjections`, and the runtime composition service `evofenceRuntime` (`DshComposition` contract in [`src/hosts/dsh/types.ts`](src/hosts/dsh/types.ts)), and registers the native session control tools `evofence_status`, `evofence_continue`, `evofence_pause`, `evofence_resume`, `evofence_reconcile`, and `evofence_evaluate`. Kernel policy, reservations, claims, and independent evaluation remain in the injected runtime ports. The Cordis API is still pre-stable; see the official [tool tutorial](https://deepseek-harness.github.io/deepseek-harness/en/develop/basic/tool) and [bundle guide](https://deepseek-harness.github.io/deepseek-harness/en/develop/basic/publish).
 
 Experiment manifest example:
 
@@ -304,16 +306,16 @@ npm run build        # tsc: compile src/**/*.ts into dist/ plus .d.ts / .d.ts.ma
 npm run typecheck    # tsc --noEmit
 npm run src:policy   # source shape: no `.js` under `src/`, no file over 350 lines
 npm run dep:check    # verify the src/ dependency graph is acyclic
-npm test             # runs npm run build first, then node --test over test/**
+npm test             # runs npm run build first, then node --test "test/**/*.test.*"
 npm run test:e2e     # runs npm run build first, then test-e2e/cli-flow.mjs
 npm run config:doc   # after building, check docs/config.md against src/lib/config/schema.ts (outside `check`, its own CI step)
-npm run check        # typecheck + src:policy + dep:check + test
+npm run check        # typecheck + src:policy + dep:check + check:core-imports + test
 npm pack --dry-run   # inspect the published tarball
 ```
 
 The source is TypeScript (`src/**/*.ts`) and the runtime and published artifact is `dist/` only: `package.json` points `bin.evofence` at `dist/cli.js`, and `exports["."]` / `types` at `dist/index.js` / `dist/index.d.ts`. `files` publishes `dist/`, `templates/`, `README.md`, `README.en.md`, `CHANGELOG.md`, `LICENSE` and `docs/pi-tool-strategy.md`. Tests import `dist/**` directly (ADR-0004), so `npm test` always builds first; re-run `npm run build` after editing source and never read a stale `dist/` as a test result.
 
-Two local-versus-CI facts worth knowing: `npm test` runs bare `node --test`, so a local run also discovers `experiments/capability/check.test.mjs` (about 20 extra cases) that CI never sees, and the case counts are not comparable. `npm run check:core-imports` is part of `check` and CI now, behind a shrink-only baseline: the 39 pre-existing I08 diagnostics are recorded, a new diagnostic fails, and a baseline entry that disappeared fails too. `npm run check:skips` asserts both the skip declarations and the test identities the runner actually skips — the real Pi/DSH suites skip on every CI leg because the native packages are not installed there, so a green CI run is not host coverage — and it is carried by `scripts/verify-ci-environment.mjs --skips`. `npm run check:gate-parity` keeps CI's step list in parity with `npm run check` and requires a `timeout-minutes` in both workflows.
+Several local-versus-CI facts worth knowing: `npm test` scopes discovery to `node --test "test/**/*.test.*"` so gitignored `experiments/capability/check.test.mjs` is not picked up locally, while local and CI host coverage can still differ when native Pi/DSH packages are installed locally. `npm run check:core-imports` is part of `check` and CI now, behind a shrink-only baseline: the 39 pre-existing I08 diagnostics are recorded, a new diagnostic fails, and a baseline entry that disappeared fails too. `npm run check:skips` asserts both the skip declarations and the test identities the runner actually skips — the real Pi/DSH suites skip on every CI leg because the native packages are not installed there, so a green CI run is not host coverage — and it is carried by `scripts/verify-ci-environment.mjs --skips`. `npm run check:gate-parity` keeps both `ci.yml` and `publish.yml` in parity with the project gates and requires a `timeout-minutes` in both workflows.
 
 Consumers get types through `exports["."].types`, which resolves to `dist/index.d.ts`; the public API is whatever `src/index.ts` re-exports (no count is written down here, so an additive export does not make this line wrong). `npm pack --dry-run` confirms the tarball is the dist-only shape.
 

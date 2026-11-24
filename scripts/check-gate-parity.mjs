@@ -1,16 +1,17 @@
 /**
  * Gate-parity guard (audit G10).
  *
- * `.github/workflows/ci.yml` hand-replicates the `npm run check` composition instead of calling it,
- * and the workflow itself says so. That is a deliberate choice — each gate reports its own failure —
- * but it means dropping a script from `package.json#scripts.check`, or dropping its CI step, changes
- * the project gate silently. This guard reads both files and asserts:
+ * `.github/workflows/ci.yml` and `.github/workflows/publish.yml` hand-replicate the project gates
+ * instead of calling `npm run check`, so each gate reports its own failure. Dropping a script from
+ * `package.json#scripts.check`, or dropping a shared CI/publish step, would otherwise weaken a
+ * workflow silently. This guard reads `package.json`, `ci.yml`, and `publish.yml` and asserts:
  *
- *   1. every script inside `check` is executed by a CI step;
+ *   1. every script inside `check`, plus the shared workflow gates (`build`, `config:doc`,
+ *      `check:skips`, `check:gate-parity`, `test:e2e`), is executed by both workflows;
  *   2. both workflows declare a job `timeout-minutes` (`node --test` has no default timeout, so a
  *      hung test otherwise holds a runner until GitHub's six-hour default).
  *
- * It is not part of `check` (it audits CI, not the source tree); CI runs it as its own step.
+ * It is not part of `check` (it audits CI/publish, not the source tree); both workflows run it.
  */
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -34,21 +35,26 @@ export function workflowScripts(workflowText) {
   return found;
 }
 
+export const SHARED_WORKFLOW_GATES = ['build', 'config:doc', 'check:skips', 'check:gate-parity', 'test:e2e'];
+
 /**
  * Problems found, as human-readable lines. An empty array means the composition is in parity.
- * The inputs are parameters so the negative controls in `test/gate-parity.test.js` can mutate them.
+ * The inputs are parameters so the negative controls in `test/audit-2026-10-07-fixes.test.js`
+ * and `test/pi-opencode-ci-fixes.test.js` can mutate them.
  */
 export function gateParityProblems({ pkg, ci, publish }) {
   const problems = [];
   const checkScripts = scriptsIn(pkg?.scripts?.check ?? '');
   if (checkScripts.length === 0) problems.push('package.json#scripts.check does not name any npm script');
-  const ciRuns = workflowScripts(ci ?? '');
-  for (const name of checkScripts) {
-    if (!ciRuns.has(name)) {
-      problems.push(`check runs "${name}" but .github/workflows/ci.yml never executes it`);
-    }
-  }
+  const requiredScripts = [...new Set([...checkScripts, ...SHARED_WORKFLOW_GATES])];
   for (const [file, workflow] of [['ci.yml', ci], ['publish.yml', publish]]) {
+    const runs = workflowScripts(workflow ?? '');
+    for (const name of requiredScripts) {
+      if (!runs.has(name)) {
+        const source = checkScripts.includes(name) ? 'check' : 'CI/publish gate';
+        problems.push(`${source} runs "${name}" but .github/workflows/${file} never executes it`);
+      }
+    }
     if (!/timeout-minutes:\s*\d+/m.test(workflow ?? '')) {
       problems.push(`.github/workflows/${file} declares no job timeout-minutes`);
     }
