@@ -58,9 +58,13 @@ export function computeFrontier(
     if (graph.isAbandoned(node.nodeId)) continue;
     const nodeState = facts.states.get(node.nodeId) ?? null;
     if (settled(nodeState)) continue;
-    const claim: Claim | null = findClaim(state.claims, node.nodeId) ?? null;
+    const current = facts.bindings?.get(node.nodeId) ?? facts.branches?.get(node.nodeId)?.binding;
+    const claim: Claim | null = findClaim(state.claims, node.nodeId, current?.attemptOrdinal, current?.epoch) ?? null;
     // Optional branch facts are valid for non-join graphs, but not for an outstanding join.
-    if (node.kind === 'join') joinGate(graph, facts, node.nodeId);
+    if (node.kind === 'join') {
+      const gate = joinGate(graph, facts, node.nodeId);
+      if (!gate.ok) throw gate.error;
+    }
     const readiness = evaluateReadiness(graph, node.nodeId, facts);
     const disposition = dispositionOf(nodeState, readiness);
     entries.push({

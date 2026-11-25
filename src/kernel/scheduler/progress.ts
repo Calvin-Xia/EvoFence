@@ -23,6 +23,7 @@ import type { Instant } from '../../protocol/index.js';
 import { classifyClaim, liveAttemptClaims } from './activity.js';
 import { compareClaims } from './claim.js';
 import { joinGate } from './fanin.js';
+import { declarationsOf } from './resources.js';
 import type {
   DispatchRound,
   FrontierEntry,
@@ -60,7 +61,7 @@ function classify(
 ): WaitReason {
   const gone = subject.filter((nodeId) => terminated(states.get(nodeId)));
   const uncertain = subject.filter((nodeId) => states.get(nodeId) === 'unknown');
-  const hard = gone.filter((nodeId) => !hasDeclaredCover(graph.edgesTo(nodeId), nodeId));
+  const hard = gone.filter((nodeId) => !hasDeclaredCover([...graph.edgesTo(nodeId), ...graph.edgesFrom(nodeId)], nodeId));
   if (hard.length > 0) return { reason: 'blocked-by-terminated-worker', detail, blockedBy: gone };
   if (uncertain.length > 0) return { reason: 'reconcile-required', detail, blockedBy: uncertain };
   if (gone.length > 0) return { reason: 'waiting-on-repair', detail, blockedBy: gone };
@@ -79,7 +80,17 @@ function waitingStall(graph: CompiledGraph, facts: NodeFacts, entry: FrontierEnt
     };
   }
   if (gap.kind === 'join-incomplete') {
-    const gate = joinGate(graph, facts, entry.nodeId);
+    const gateResult = joinGate(graph, facts, entry.nodeId);
+    if (!gateResult.ok) {
+      return {
+        nodeId: entry.nodeId,
+        disposition: entry.disposition,
+        reason: 'reconcile-required',
+        detail: gateResult.error.message,
+        blockedBy: [entry.nodeId],
+      };
+    }
+    const gate = gateResult.value;
     return {
       nodeId: entry.nodeId,
       disposition: entry.disposition,
@@ -152,10 +163,11 @@ export function progress(input: ProgressInput): ProgressReport {
 
   for (const entry of round.frontier) {
     // Read all current claims, including this round's new ones and multiple attempts of a node.
+    const needsLease = declarationsOf(graph, entry.nodeId).length > 0;
     const claims = state.claims.filter((claim) => claim.binding.nodeId === entry.nodeId).sort(compareClaims);
     let liveClaim = false;
     for (const claim of claims) {
-      const activity = classifyClaim(claim, state.leases, now);
+      const activity = classifyClaim(claim, state.leases, now, needsLease);
       if (activity === 'live') {
         liveClaim = true;
         continue;
@@ -177,7 +189,7 @@ export function progress(input: ProgressInput): ProgressReport {
     if (stuck !== null) stalls.push(stuck);
   }
 
-  const inFlight = liveAttemptClaims(round.frontier, state, now).length > 0;
+  const inFlight = liveAttemptClaims(round.frontier, state, now, graph).length > 0;
   const status: ProgressStatus =
     round.frontier.length === 0 ? 'complete' : inFlight ? 'dispatchable' : 'stalled';
 

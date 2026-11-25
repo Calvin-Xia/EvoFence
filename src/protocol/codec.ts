@@ -15,7 +15,8 @@
  * do not re-check the same field.
  */
 import type { Def } from './defs.js';
-import { fail, type ErrorCode, type ErrorEnvelope } from './errors.js';
+import { checkSemanticVariant, findNestedProtocolError, refName, resolveRef, versionErrorFromFailure } from './constraints.js';
+import { fail, type ErrorEnvelope } from './errors.js';
 import { DEFS, type DefName } from './objects/index.js';
 import type { Decoded } from './types.js';
 import { gateRuntimeVersion, type SchemaVersion } from './version.js';
@@ -41,22 +42,21 @@ function show(value: unknown): string {
   return String(value);
 }
 
-/** Stable rendering for `uniqueItems`: key order in the input must not affect equality. */
+/** Stable rendering for `uniqueItems`: matches kernel canonical() on undefined keys and non-finite numbers. */
 function canonical(value: unknown): string {
-  if (value === null || typeof value !== 'object') return JSON.stringify(value) ?? 'undefined';
-  if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
-  const entries = Object.entries(value as Record<string, unknown>).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonical(v)}`).join(',')}}`;
-}
-
-/** `#/$defs/TaskContract` -> `TaskContract`. Every ref in the table is pinned by the drift test. */
-function refName(ref: string): DefName {
-  return ref.slice('#/$defs/'.length) as DefName;
-}
-
-/** The `$defs` lookup with the type telling the truth about a name that is not in the table. */
-function resolveRef(ref: string): Def | undefined {
-  return (DEFS as Readonly<Record<string, Def | undefined>>)[refName(ref)];
+  if (value === null || value === undefined) return 'null';
+  if (typeof value === 'string' || typeof value === 'boolean') return JSON.stringify(value);
+  if (typeof value === 'number') return Number.isFinite(value) ? JSON.stringify(value) : 'null';
+  if (Array.isArray(value)) return `[${value.map((item) => canonical(item)).join(',')}]`;
+  if (typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    const fields = Object.keys(record)
+      .filter((key) => record[key] !== undefined)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${canonical(record[key])}`);
+    return `{${fields.join(',')}}`;
+  }
+  return JSON.stringify(String(value));
 }
 
 /**
@@ -232,6 +232,11 @@ function validate(spec: Def, value: unknown, at: string, depth = 0): Failure | n
   if (spec.not !== undefined && validate(spec.not, value, at, depth + 1) === null) {
     return { keyword: 'not', message: `${at}: value matches a forbidden shape` };
   }
+  const resolvedName = spec.$ref !== undefined ? refName(spec.$ref) : null;
+  if (resolvedName !== null) {
+    const semantic = checkSemanticVariant(resolvedName, value, at);
+    if (semantic !== null) return semantic;
+  }
   return null;
 }
 
@@ -243,29 +248,21 @@ function validate(spec: Def, value: unknown, at: string, depth = 0): Failure | n
 function versionError(specName: DefName, value: unknown, at: string): ErrorEnvelope | null {
   const failure = validate(DEFS[specName], value, at);
   if (failure === null) return null;
-  const code: ErrorCode = failure.keyword === 'const' || failure.keyword === 'enum' ? 'EFK_PROTOCOL_UNSUPPORTED' : 'EFK_SCHEMA_INVALID';
-  return fail(code, failure.message);
+  return versionErrorFromFailure(failure.keyword, failure.message);
 }
 
 /** Decode one definition. Unknown fields and unknown enum/const values are rejected. */
 export function decode<K extends DefName>(name: K, value: unknown): Validated<K> {
   // An envelope carries its version pair under `protocol`, and `SCHEMAS.md §3` S02 makes an unknown
-  // pair a protocol error wherever it appears. Run that gate first so callers never have to
-  // remember an ordering. The truth source is whatever definition the frozen document points
-  // `protocol` at: runtime envelopes use `ProtocolVersion`, asset envelopes use
-  // `AssetProtocolVersion` (`evofence.assets/1 @ 1.0.0`). Definitions that declare no `protocol`
-  // are untouched.
-  const declared = (DEFS[name] as Def).properties?.protocol;
-  if (declared?.$ref !== undefined) {
-    const protocol = value !== null && typeof value === 'object' ? (value as { protocol?: unknown }).protocol : undefined;
-    if (protocol !== undefined) {
-      const error = versionError(refName(declared.$ref) as DefName, protocol, `${name}.protocol`);
-      if (error !== null) return { ok: false, error };
-    }
-  }
+  // pair a protocol error wherever it appears (including nested envelopes). Run that gate first so
+  // callers never have to remember an ordering.
+  const nestedError = findNestedProtocolError(DEFS[name], value, name, name, validate);
+  if (nestedError !== null) return { ok: false, error: nestedError };
   const failure = validate(DEFS[name], value, name);
-  if (failure === null) return { ok: true, value: value as Decoded<K> };
-  return { ok: false, error: fail('EFK_SCHEMA_INVALID', failure.message) };
+  if (failure !== null) return { ok: false, error: fail('EFK_SCHEMA_INVALID', failure.message) };
+  const topSemantic = checkSemanticVariant(name, value, name);
+  if (topSemantic !== null) return { ok: false, error: fail('EFK_SCHEMA_INVALID', topSemantic.message) };
+  return { ok: true, value: value as Decoded<K> };
 }
 
 /**

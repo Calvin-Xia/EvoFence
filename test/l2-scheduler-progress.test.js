@@ -60,7 +60,9 @@ test('cp3 fan-in — an incomplete required fan-in is not ready, and no branch i
   const join = round.frontier.find((node) => node.nodeId === 'nJ');
   assert.equal(join.disposition, 'waiting');
 
-  const gate = joinGate(graph, facts, 'nJ');
+  const gateResult = joinGate(graph, facts, 'nJ');
+  assert.equal(gateResult.ok, true);
+  const gate = gateResult.value;
   assert.equal(gate.status, 'waiting');
   assert.deepEqual(gate.requiredBranches, ['nA', 'nB', 'nC']);
   assert.deepEqual(gate.missing, ['nB', 'nC']);
@@ -81,7 +83,9 @@ test('cp3 fan-in — a completely succeeded fan-in releases the join', () => {
     branches: { nA: branchFacts('succeeded'), nB: branchFacts('succeeded'), nC: branchFacts('succeeded') },
   });
 
-  assert.equal(joinGate(compiled(spec), facts, 'nJ').status, 'verifying');
+  const gateResult = joinGate(compiled(spec), facts, 'nJ');
+  assert.equal(gateResult.ok, true);
+  assert.equal(gateResult.value.status, 'verifying');
   assert.deepEqual(dispatched(dispatchRound(roundInput(spec, { facts }))), ['nJ']);
 });
 
@@ -135,7 +139,9 @@ test('cp3 deadlock — an expired lease is surfaced and stops counting as in-fli
 
 test('cp3 cancel — a cancelled branch keeps its slot in the join report', () => {
   const facts = outstandingJoinFacts();
-  const gate = joinGate(compiled(joinSpec()), facts, 'nJ');
+  const gateResult = joinGate(compiled(joinSpec()), facts, 'nJ');
+  assert.equal(gateResult.ok, true);
+  const gate = gateResult.value;
   const cancelled = gate.branchReport.find((branch) => branch.nodeId === 'nC');
 
   assert.equal(cancelled.state, 'cancelled');

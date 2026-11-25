@@ -76,6 +76,7 @@ export interface SchedulerState {
   readonly revision: number;
   readonly claims: readonly Claim[];
   readonly leases: LeaseTable;
+  readonly fairness?: FairnessState;
 }
 
 /** Why a node got this verdict, in the order the gates were evaluated. */

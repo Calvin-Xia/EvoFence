@@ -15,10 +15,12 @@ import type { GraphAuthority, GraphContext, GraphIssue, GraphPatch, GraphSpec, N
 
 /** The runtime facts a patch transaction adds to plain graph validation. */
 export interface PatchContext extends GraphContext {
-  /** Nodes that produced artifacts, decisions or failures; they cannot be removed. */
+  /** Nodes that produced artifacts, decisions or failures; they cannot be removed or mutated. */
   readonly evidenceNodeIds?: readonly string[];
   /** Nodes the patch removes (its `removals` list), used by the evidence rule. */
   readonly removedNodeIds?: readonly string[];
+  /** Nodes the patch modifies (its `changes` list), used by the evidence rule. */
+  readonly changedNodeIds?: readonly string[];
   /** Nodes abandoned before this patch; the abandoned set is cumulative. */
   readonly priorAbandonedNodeIds?: readonly string[];
   /** `authorityRef` values allowed to abandon a contract-required branch. */
@@ -57,6 +59,10 @@ export function checkAbandonment(spec: GraphSpec, context: PatchContext = {}): r
   for (const removed of context.removedNodeIds ?? []) {
     if (evidence.has(removed)) removal(`removal of ${removed} deletes a branch that produced evidence`);
     if (prior.has(removed)) removal(`removal of ${removed} deletes an abandoned branch's evidence`);
+  }
+  for (const changed of context.changedNodeIds ?? []) {
+    if (evidence.has(changed)) removal(`change to ${changed} mutates a branch that produced evidence`);
+    if (prior.has(changed)) removal(`change to ${changed} mutates an abandoned branch's evidence`);
   }
   return issues;
 }

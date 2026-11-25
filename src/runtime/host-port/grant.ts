@@ -66,9 +66,15 @@ export function budgetWithin(child: BudgetPolicy, parent: BudgetPolicy): boolean
   );
 }
 
-/** A grant is live only while it is unrevoked and unexpired. Callers pass the clock. */
-export function grantIsLive(grant: Readonly<{ revoked: boolean; expiresAt: DelegationGrant['expiresAt'] }>, now: DelegationGrant['expiresAt']): boolean {
-  return !grant.revoked && now < grant.expiresAt;
+/** A grant is live only while it is unrevoked and unexpired. Callers pass the clock and optional revocation epoch fence. */
+export function grantIsLive(
+  grant: Readonly<{ revoked: boolean; expiresAt: DelegationGrant['expiresAt']; revocationEpoch?: number }>,
+  now: DelegationGrant['expiresAt'],
+  revokedEpoch?: number,
+): boolean {
+  if (grant.revoked || now >= grant.expiresAt) return false;
+  if (revokedEpoch !== undefined && revokedEpoch > (grant.revocationEpoch ?? 0)) return false;
+  return true;
 }
 
 /**
@@ -115,8 +121,13 @@ export function revokeGrant(grant: DelegationGrant, revocationEpoch: number): De
 }
 
 /** True when `scope` is inside the grant's range and the grant is live at `now`. */
-export function grantCovers(grant: DelegationGrant, scope: Scope, now: DelegationGrant['expiresAt']): boolean {
-  return grantIsLive(grant, now) && scopeWithin(scope, grant.scope);
+export function grantCovers(
+  grant: DelegationGrant,
+  scope: Scope,
+  now: DelegationGrant['expiresAt'],
+  revokedEpoch?: number,
+): boolean {
+  return grantIsLive(grant, now, revokedEpoch) && scopeWithin(scope, grant.scope);
 }
 
 /** Convenience for callers that hold a `Clock` rather than a raw instant. */

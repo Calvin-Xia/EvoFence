@@ -4,8 +4,8 @@ import { exportDelivery, exportDeliveryFile } from './export.js';
 import type { FileScope, ImportedDelivery, RuntimeBindings } from './types.js';
 
 export { MAPPINGS } from './mapping.js';
-export { difference, mappingReport, renderLossReport } from './loss.js';
-export type { Difference } from './loss.js';
+export { DEFAULT_LOSS_REPORT_METRICS, difference, mappingReport, renderLossReport } from './loss.js';
+export type { Difference, LossReportMetrics, LossReportOptions } from './loss.js';
 export type { BridgeResult, DeliverySnapshot, FileScope, ImportedDelivery, Json, LossEntry, RuntimeBindings } from './types.js';
 
 /**

@@ -476,11 +476,12 @@ async function guardMain(argv) {
   for (const record of files.values()) scanRecord(record);
   if (entries.runtime) {
     const sf=program.getSourceFile(entries.runtime), moduleSymbol=checker.getSymbolAtLocation(sf);
-    if (moduleSymbol) for (let s of checker.getExportsOfModule(moduleSymbol)) if (s.name==='createKernel') {
+    const factoryNames = new Set(['createKernel', 'createSessionService']);
+    if (moduleSymbol) for (let s of checker.getExportsOfModule(moduleSymbol)) if (factoryNames.has(s.name)) {
       if (s.flags & ts.SymbolFlags.Alias) s=checker.getAliasedSymbol(s);
       const d=s.valueDeclaration;
       const fn=d && ts.isVariableDeclaration(d) ? d.initializer : d;
-      if (!fn || !ts.isFunctionLike(fn) || fn.parameters.length===0 || !(fn.parameters[0].name.getText()==='ports' || isPortType(fn.parameters[0]))) fail('I08','INJECTION_BOUNDARY_UNKNOWN',entries.runtime,'createKernel must expose a lexical Ports parameter; unknown injection boundary cannot pass');
+      if (!fn || !ts.isFunctionLike(fn) || fn.parameters.length===0 || !(fn.parameters[0].name.getText()==='ports' || isPortType(fn.parameters[0]))) fail('I08','INJECTION_BOUNDARY_UNKNOWN',entries.runtime,s.name+' must expose a lexical Ports parameter; unknown injection boundary cannot pass');
     }
   }
   if (errors.length) { finish({ stage: 'source', compiler: ts.version }); return; }
@@ -637,10 +638,11 @@ async function guardMain(argv) {
       }
       for(const [name,id] of Object.entries(job.entries)){
         const ns=modules.get(id).namespace;
-        if(name==='runtime' && typeof ns.createKernel!=='function')violations.push({rule:'I07',code:'FACTORY_REQUIRED',message:'runtime entry must export createKernel; incomplete runtime cannot pass'});
-        if(typeof ns.createKernel==='function'){
+        const factories=['createKernel','createSessionService'].filter(key=>typeof ns[key]==='function');
+        if(name==='runtime' && factories.length===0)violations.push({rule:'I07',code:'FACTORY_REQUIRED',message:'runtime entry must export createKernel or createSessionService; incomplete runtime cannot pass'});
+        for(const key of factories){
           factoryCount++;
-          await invoke(ns.createKernel,[injected]);
+          await invoke(ns[key],[injected]);
         }
         for(const key of Object.keys(ns)) if(typeof ns[key]==='function' && /(^reduce|reducer|negotiate)/i.test(key) && !job.probes.some(p=>p.module===name&&p.export===key)){
           violations.push({rule:'I07',code:'PROBE_REQUIRED',message:'explicit deterministic input required for '+name+'.'+key});

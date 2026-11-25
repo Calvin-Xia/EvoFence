@@ -1,12 +1,20 @@
 /** One lease-aware classification shared by progress, dispatch and explicit reclamation. */
 import type { Instant } from '../../protocol/index.js';
+import type { CompiledGraph } from '../graph/index.js';
 import { compareClaims } from './claim.js';
+import { declarationsOf } from './resources.js';
 import type { Claim, FrontierEntry, LeaseTable, SchedulerState } from './types.js';
 
 export type ClaimActivity = 'live' | 'lease-expired' | 'claim-without-lease';
 
-/** Owner identity alone is insufficient: the lease must also belong to this attempt's epoch. */
-export function classifyClaim(claim: Claim, table: LeaseTable, now: Instant): ClaimActivity {
+/** Owner identity alone is insufficient: resource-declaring nodes need a live grant matching this attempt's epoch. */
+export function classifyClaim(
+  claim: Claim,
+  table: LeaseTable,
+  now: Instant,
+  needsLease = true,
+): ClaimActivity {
+  if (!needsLease) return 'live';
   const owned = table.grants.filter(
     (grant) => grant.ownerClaimId === claim.claimId && grant.epoch === claim.binding.epoch,
   );
@@ -14,16 +22,21 @@ export function classifyClaim(claim: Claim, table: LeaseTable, now: Instant): Cl
   return owned.length === 0 ? 'claim-without-lease' : 'lease-expired';
 }
 
-/** Count only live claims on this graph's unsettled execution frontier, never historical rows. */
+/** Count only live claims (leased or declared resource-free) on this graph's unsettled execution frontier. */
 export function liveAttemptClaims(
-  frontier: readonly FrontierEntry[], state: SchedulerState, now: Instant,
+  frontier: readonly FrontierEntry[],
+  state: SchedulerState,
+  now: Instant,
+  graph?: CompiledGraph,
 ): readonly Claim[] {
   const nodes = new Set(frontier.filter((entry) =>
     entry.disposition === 'dispatchable' || entry.disposition === 'claimed' || entry.disposition === 'active',
   ).map((entry) => entry.nodeId));
-  return state.claims.filter((claim) =>
-    nodes.has(claim.binding.nodeId) && classifyClaim(claim, state.leases, now) === 'live',
-  ).sort(compareClaims);
+  return state.claims.filter((claim) => {
+    if (!nodes.has(claim.binding.nodeId)) return false;
+    const needsLease = graph === undefined ? true : declarationsOf(graph, claim.binding.nodeId).length > 0;
+    return classifyClaim(claim, state.leases, now, needsLease) === 'live';
+  }).sort(compareClaims);
 }
 
 export interface ReclaimTransition {

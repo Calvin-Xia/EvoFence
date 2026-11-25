@@ -38,9 +38,9 @@ export function hasRealConsumer(edges: readonly EdgeSpec[]): boolean {
   return hasRoutingOutgoing(edges) || hasBlockingConsumer(edges);
 }
 
-/** F7: some `repair`/`fallback` edge targets `nodeId`, so it can still receive a new attempt. */
-export function hasDeclaredCover(edgesTo: readonly EdgeSpec[], nodeId: string): boolean {
-  return edgesTo.some((edge) => edge.to === nodeId && (edge.type === 'repair' || edge.type === 'fallback'));
+/** F7: some `repair`/`fallback` edge targets or routes from `nodeId`, so recovery cover is declared. */
+export function hasDeclaredCover(edges: readonly EdgeSpec[], nodeId: string): boolean {
+  return edges.some((edge) => (edge.to === nodeId || edge.from === nodeId) && (edge.type === 'repair' || edge.type === 'fallback'));
 }
 
 /** `when` is guaranteed non-null for `route`/`repair`/`fallback` by the edge shape gate. */

@@ -46,10 +46,13 @@ test('cp3 ignore wildcards and zero-directory double-star patterns cannot bypass
   const { delivery, bindings } = fixture(), { bridge } = witnesses();
   const directory = path.join(root, 'old-x'); mkdirSync(directory);
   const file = path.join(directory, 'copy.yaml'); writeFileSync(file, stringify(delivery));
-  for (const pattern of ['/old-?/', '**/old-?/', 'old-*/', '[old]/']) {
+  const cleanFile = path.join(root, 'clean.yaml'); writeFileSync(cleanFile, stringify(delivery));
+  for (const pattern of ['/old-?/', '**/old-?/', 'old-*/', 'old-[xyz]/', '[unclosed/']) {
     writeFileSync(path.join(root, '.gitignore'), pattern + '\n');
     assert.equal(bridge.importFile(file, { root }, bindings).error.code, 'EFK_AUTHORITY_DENIED', pattern);
   }
+  writeFileSync(path.join(root, '.gitignore'), '*.py[cod]\n[Bb]uild/\n');
+  assert.equal(bridge.importFile(cleanFile, { root }, bindings).ok, true, 'bracket globs must not falsely reject non-matching files');
 }));
 test('cp3 export never rewrites source existing output or hardlink alias', () => temporary(root => {
   const { delivery, bindings } = fixture(), { bridge } = witnesses();

@@ -52,7 +52,7 @@ function dispatchModeFor(event: Event, current: ReplayState['dispatchMode']): Re
  * prefix). Only `events` after the seed may be passed; the seed's `lastSequence` is the continuity
  * anchor.
  */
-export function replay(events: readonly Event[], seed?: ReplayState): StoreResult<ReplayState> {
+export function replay(events: readonly Event[], seed?: ReplayState, initialEpoch?: number): StoreResult<ReplayState> {
   const first = events[0];
   const sessionId = seed?.sessionId ?? first?.sessionId;
   if (sessionId === undefined) {
@@ -60,8 +60,18 @@ export function replay(events: readonly Event[], seed?: ReplayState): StoreResul
   }
 
   let revision = seed?.revision ?? 0;
-  const baseline = first?.type === 'session.epoch-changed' ? first.epoch - 1 : first?.epoch;
-  let epoch = seed?.epoch ?? baseline ?? 1;
+  let epoch: number;
+  if (seed !== undefined) {
+    epoch = seed.epoch;
+  } else if (initialEpoch !== undefined) {
+    epoch = initialEpoch;
+  } else if (first === undefined) {
+    return storeFail('EFK_INVARIANT_VIOLATION', 'cannot determine session epoch without events, seed, or initialEpoch');
+  } else if (first.type === 'session.epoch-changed') {
+    return storeFail('EFK_INVARIANT_VIOLATION', `session.epoch-changed ${first.eventId} cannot open replay without a seed or explicit initialEpoch`);
+  } else {
+    epoch = first.epoch;
+  }
   let lastSequence = seed?.lastSequence ?? -1;
   let dispatchMode: ReplayState['dispatchMode'] = seed?.dispatchMode ?? 'active';
 
@@ -99,7 +109,11 @@ export function replay(events: readonly Event[], seed?: ReplayState): StoreResul
       }
       const key = stateKey(binding.nodeId, binding.attemptOrdinal);
       const previous = states.get(key);
-      if (previous !== undefined && before !== previous.state) {
+      if (previous === undefined) {
+        if (before !== null && before !== 'pending') {
+          return storeFail('EFK_INVARIANT_VIOLATION', `initial transition ${event.eventId} for ${key} cannot claim before=${before}`);
+        }
+      } else if (before !== previous.state) {
         return storeFail('EFK_INVARIANT_VIOLATION', `transition ${event.eventId} claims before=${before} but ${key} is ${previous.state}`);
       }
       states.set(key, {
@@ -111,6 +125,12 @@ export function replay(events: readonly Event[], seed?: ReplayState): StoreResul
       });
     }
 
+    if (event.type === 'session.paused' && (dispatchMode === 'cancelling' || dispatchMode === 'cancelled')) {
+      return storeFail('EFK_CANCEL_UNCONFIRMED', `cannot pause cancelling/cancelled session at ${event.eventId}`);
+    }
+    if (event.type === 'session.resumed' && dispatchMode !== 'paused') {
+      return storeFail('EFK_INVARIANT_VIOLATION', `cannot resume session from ${dispatchMode} at ${event.eventId}`);
+    }
     dispatchMode = dispatchModeFor(event, dispatchMode);
   }
 

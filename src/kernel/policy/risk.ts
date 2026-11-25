@@ -17,7 +17,7 @@ import type { EffectiveAuthority } from './authority.js';
 import type { BudgetSnapshot } from './budget.js';
 import type { UsageCompleteness } from './usage.js';
 import type { PolicyResult, TrustDomain } from './types.js';
-import type { GuaranteeGap, NegotiationResult } from './wire.js';
+import type { GuaranteeGap, HostManifest, NegotiationResult } from './wire.js';
 
 type Gap = GuaranteeGap;
 type Confidence = 'verified' | 'partial' | 'unknown' | 'absent';
@@ -48,6 +48,8 @@ export interface RiskInput {
   readonly negotiation: PolicyResult<NegotiationResult>;
   readonly budget: { readonly snapshot: BudgetSnapshot; readonly error: ErrorEnvelope | null };
   readonly usage: UsageCompleteness;
+  readonly manifest?: Pick<HostManifest, 'isolation'>;
+  readonly isolation?: HostManifest['isolation'];
 }
 
 /** Evidence confidence recorded for later judging; a gap is evidence of a weaker guarantee, not a break. */
@@ -76,14 +78,17 @@ export function decide(input: RiskInput): PolicyDecision {
   if (!input.negotiation.ok) return decision('deny', 'disabled', 'unknown', ['protocol'], input.negotiation.error);
 
   const authority = input.authority.value;
-  if (policy.requireTrustDomain === 'os-sandbox' && authority.trustDomain !== 'os-sandbox') {
-    return decision(
-      'deny',
-      'disabled',
-      'unknown',
-      ['trust-domain'],
-      fail('EFK_AUTHORITY_DENIED', 'policy requires an OS sandbox but the effective trust domain is same-user; hooks and worktrees are not an OS sandbox', authority.nodeIds),
-    );
+  if (policy.requireTrustDomain === 'os-sandbox') {
+    const hostIsolation = input.manifest?.isolation ?? input.isolation;
+    if (authority.trustDomain !== 'os-sandbox' || hostIsolation === undefined || hostIsolation.status !== 'verified') {
+      return decision(
+        'deny',
+        'disabled',
+        'unknown',
+        ['trust-domain'],
+        fail('EFK_AUTHORITY_DENIED', 'policy requires an OS sandbox with verified HostManifest.isolation; hooks and worktrees are not an OS sandbox', authority.nodeIds),
+      );
+    }
   }
 
   const negotiation = input.negotiation.value;

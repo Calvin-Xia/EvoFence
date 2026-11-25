@@ -31,6 +31,7 @@ export interface LoopProgress {
   readonly wallClockMs: number;
   readonly tokens: number;
   readonly usdMicros: number;
+  readonly depth?: number;
 }
 
 /** What one finished iteration added, in the same units as the loop bounds. */
@@ -47,6 +48,7 @@ export function settleIteration(progress: LoopProgress, delta: IterationDelta): 
     wallClockMs: progress.wallClockMs + delta.wallClockMs,
     tokens: progress.tokens + delta.tokens,
     usdMicros: progress.usdMicros + delta.usdMicros,
+    ...(progress.depth !== undefined ? { depth: progress.depth } : {}),
   };
 }
 
@@ -59,6 +61,7 @@ export function exhaustedBound(loop: LoopSpec, progress: LoopProgress): LoopBoun
     if (tokens !== null && progress.tokens >= tokens) return 'maxTokensOrCost';
     if (usdMicros !== null && progress.usdMicros >= usdMicros) return 'maxTokensOrCost';
   }
+  if (loop.maxDepth !== undefined && progress.depth !== undefined && progress.depth >= loop.maxDepth) return 'maxDepth';
   return null;
 }
 

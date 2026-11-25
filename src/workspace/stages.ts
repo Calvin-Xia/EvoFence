@@ -25,8 +25,20 @@ export function stageOperations(options: WorkspaceOptions, instance: string) {
     } finally { await releaseLock(lock.value); }
   }
   async function differences(record: StageRecord) {
-    const actual = await treeFiles(record.root);
-    const changes = changesBetween(await driver.files(record.stage.base), actual);
+    const baseFiles = await driver.files(record.stage.base);
+    let actual = await treeFiles(record.root);
+    if (process.platform === 'win32') {
+      const normalized = Object.assign(Object.create(null), actual) as Record<string, (typeof actual)[string]>;
+      for (const [filePath, file] of Object.entries(actual)) {
+        if (record.modes !== undefined && Object.hasOwn(record.modes, filePath)) {
+          normalized[filePath] = { content: file.content, executable: record.modes[filePath] };
+        } else if (Object.hasOwn(baseFiles, filePath) && baseFiles[filePath].content === file.content) {
+          normalized[filePath] = { content: file.content, executable: baseFiles[filePath].executable };
+        }
+      }
+      actual = { ...normalized };
+    }
+    const changes = changesBetween(baseFiles, actual);
     for (const change of changes) {
       const permitted = checkScope(record.stage.grant.scope, change.path, 'write', options.resourcePaths);
       if (!permitted.ok) throw new WorkspaceIOError('EFK_AUTHORITY_DENIED', permitted.error.message);
@@ -40,18 +52,33 @@ export function stageOperations(options: WorkspaceOptions, instance: string) {
       const stage: WorkspaceStage = structuredClone({ ...request, stageId: randomUUID() });
       const root = await driver.stage(stage.base, stage.stageId);
       await mkdir(path.join(driver.controlDir, 'stage-records'), { recursive: true });
-      await atomicJSON(recordFile(stage.stageId), { stage, root, sealed: null });
+      await atomicJSON(recordFile(stage.stageId), { stage, root, sealed: null, modes: {} });
       return storeOk(stage);
     },
     read: (stage: WorkspaceStage, file: string) => withStage(stage, async record => {
       const checked = checkScope(stage.grant.scope, file, 'read', options.resourcePaths);
-      return checked.ok ? storeOk(await readText(record.root, file)) : checked;
+      if (!checked.ok) return checked;
+      const actual = await readText(record.root, file);
+      if (actual === null || process.platform !== 'win32') return storeOk(actual);
+      if (record.modes !== undefined && Object.hasOwn(record.modes, file)) {
+        return storeOk({ content: actual.content, executable: record.modes[file] });
+      }
+      const baseFile = (await driver.files(record.stage.base))[file];
+      return storeOk(baseFile !== undefined && baseFile.content === actual.content
+        ? { content: actual.content, executable: baseFile.executable }
+        : actual);
     }),
     write: (stage: WorkspaceStage, change: WorkspaceChange) => withStage(stage, async record => {
       if (record.sealed !== null) return storeFail('EFK_CLAIM_CONFLICT', 'sealed candidate is immutable; open a new stage');
       const checked = checkScope(stage.grant.scope, change.path, 'write', options.resourcePaths);
       if (!checked.ok) return checked;
       await writeText(record.root, change.path, change.file);
+      if (process.platform === 'win32') {
+        const modes: Record<string, boolean> = { ...(record.modes ?? {}) };
+        if (change.file === null) delete modes[change.path];
+        else modes[change.path] = change.file.executable;
+        await atomicJSON(recordFile(stage.stageId), { ...record, modes });
+      }
       return storeOk(undefined);
     }),
     diff: (stage: WorkspaceStage) => withStage(stage, async record => storeOk(await differences(record))),

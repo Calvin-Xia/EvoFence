@@ -64,12 +64,27 @@ function refuse(code: GraphIssue['code'], message: string): PatchResult {
 }
 
 function edgeBindingChanged(edge: EdgeSpec, previous: EdgeSpec | undefined): boolean {
+  if (previous === undefined) return true;
   if (edge.type !== 'data') return false;
-  if (previous === undefined) return edge.artifact !== null;
   if (edge.expect === null || previous.expect === null) return edge.expect !== previous.expect;
   if (!sameSchema(edge.expect, previous.expect)) return true;
   if (edge.artifact === null || previous.artifact === null) return edge.artifact !== previous.artifact;
   return edge.artifact.digest !== previous.artifact.digest || !sameSchema(edge.artifact.schema, previous.artifact.schema);
+}
+
+const ROUTING_EDGE_TYPES = new Set(['route', 'repair', 'fallback']);
+
+function edgeMutated(edge: EdgeSpec, previous: EdgeSpec | undefined): boolean {
+  if (previous === undefined) return true;
+  if (edge.type !== previous.type || edge.from !== previous.from || edge.to !== previous.to) return true;
+  if (edge.type === 'data') return edgeBindingChanged(edge, previous);
+  return JSON.stringify(edge.when) !== JSON.stringify(previous.when)
+    || edge.maxAttempts !== previous.maxAttempts
+    || edge.relation !== previous.relation;
+}
+
+function edgeTouchesLocked(edge: EdgeSpec, locked: ReadonlySet<string>): boolean {
+  return locked.has(edge.to) || (ROUTING_EDGE_TYPES.has(edge.type) && locked.has(edge.from));
 }
 
 interface Candidate {
@@ -155,17 +170,17 @@ export function applyGraphPatch(current: CompiledGraph, patch: GraphPatch, conte
   }
   const nextEdges = new Map(patch.typedEdges.map((edge) => [edge.edgeId, edge]));
   for (const previous of current.edges) {
-    if (previous.type !== 'data' || !locked.has(previous.to)) continue;
+    if (!edgeTouchesLocked(previous, locked)) continue;
     const next = nextEdges.get(previous.edgeId);
-    if (next === undefined || next.type !== 'data' || next.to !== previous.to || edgeBindingChanged(next, previous)) {
-      return refuse('EFK_GRAPH_ACTIVE_NODE_MUTATION', `data input of mid-flight node ${previous.to} cannot change in place`);
+    if (next === undefined || edgeMutated(next, previous)) {
+      return refuse('EFK_GRAPH_ACTIVE_NODE_MUTATION', `edges of mid-flight node ${locked.has(previous.to) ? previous.to : previous.from} cannot change in place`);
     }
   }
   for (const edge of patch.typedEdges) {
-    if (!locked.has(edge.to)) continue;
+    if (!edgeTouchesLocked(edge, locked)) continue;
     const previous = current.edges.find((candidate) => candidate.edgeId === edge.edgeId);
-    if (edgeBindingChanged(edge, previous)) {
-      return refuse('EFK_GRAPH_ACTIVE_NODE_MUTATION', `data input of mid-flight node ${edge.to} cannot change in place`);
+    if (edgeMutated(edge, previous)) {
+      return refuse('EFK_GRAPH_ACTIVE_NODE_MUTATION', `edges of mid-flight node ${locked.has(edge.to) ? edge.to : edge.from} cannot change in place`);
     }
   }
 
@@ -178,6 +193,7 @@ export function applyGraphPatch(current: CompiledGraph, patch: GraphPatch, conte
       evidenceNodeIds: context.evidenceNodeIds,
       contractAuthorityRefs: context.contractAuthorityRefs,
       removedNodeIds: patch.removals,
+      changedNodeIds: patch.changes.map((node) => node.nodeId),
       priorAbandonedNodeIds: [...current.abandoned.keys()],
     }),
     ...checkAuthority(patch, candidate.spec, context.authority),

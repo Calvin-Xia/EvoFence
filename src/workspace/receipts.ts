@@ -29,7 +29,7 @@ export async function finish(options: WorkspaceOptions, record: ApplicationRecor
       hostInvocationId: `wi:${record.key.slice(0, 48)}`, binding: effect.binding,
       status: status === 'applied' ? 'completed' : status, artifactRefs: [evidence.value as WireArtifactRef], usage: [],
       observability: [`workspace:${record.before.workspaceId}`, `before:${record.before.digest}`,
-        `after:${application.after?.digest ?? record.before.digest}`, 'same-user; worktree is not an OS sandbox'], error };
+        `after:${application.after?.digest ?? record.before.digest}`, 'same-user', 'worktree', 'not', 'an', 'OS', 'sandbox'], error };
     completed = { receipt, evidence: evidence.value, application };
     record = { ...record, completed };
     await atomicJSON(recordPath(options, record.key), record);
@@ -39,6 +39,7 @@ export async function finish(options: WorkspaceOptions, record: ApplicationRecor
     const restored = artifacts.put(completed.evidence as WireArtifactRef, canonical(completed.application));
     if (!restored.ok) return restored;
   }
+  if (!reconcile && record.callerDispatched) return storeOk(outcome(record));
   const objectRef = putArtifact(artifacts, digest, effect.protocol as Protocol, effect.binding as Binding, 'Receipt', completed.receipt, completed.receipt.receiptId);
   if (!objectRef.ok) return objectRef;
   const current = store.exportSession(effect.binding.sessionId);

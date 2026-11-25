@@ -3,57 +3,33 @@ import { canonical, storeFail, storeOk } from '../../kernel/store/index.js';
 import { openBudgetLedger } from '../../kernel/policy/index.js';
 import { project } from './project.js';
 import { commit, event, idFor, putObject } from './journal.js';
-import { planReceipt, notExecutedReceipt } from './receipts.js';
+import { notExecutedReceipt } from './receipts.js';
 import { stepSession } from './dispatch.js';
 import { pauseSession, resumeSession, cancelSession } from './controls.js';
 import { evaluateSession } from './evaluation.js';
-import type { ReceiptOutcome } from '../../kernel/store/index.js';
+import { checkSessionPins, observeSession, receiveReceipt, seedSnapshot } from './operations.js';
 import type { RuntimeState, SessionPorts, SessionSeed, SessionService, StoreResult, ReconcileReport } from './types.js';
 
 export function createSessionService(ports: SessionPorts): SessionService {
   const seeds = new Map<string, SessionSeed>();
   function seedOf(sessionId: string): StoreResult<SessionSeed> {
     const seed = seeds.get(sessionId);
-    return seed === undefined ? storeFail('EFK_SCHEMA_INVALID', 'session has no registered seed', [sessionId]) : storeOk(seed);
+    if (seed === undefined) return storeFail('EFK_SCHEMA_INVALID', 'session has no registered seed', [sessionId]);
+    return storeOk(seed);
   }
   function read(sessionId: string): StoreResult<RuntimeState> {
     const seed = seedOf(sessionId);
     if (!seed.ok) return seed;
     const exported = ports.store.exportSession(sessionId);
     if (!exported.ok) return exported;
-    const graphPin = exported.value.events.find(e => e.type === 'graph.accepted');
-    const seedPin = exported.value.events.find(e => e.type === 'budget.changed');
-    if ((graphPin !== undefined && graphPin.payload.objectRef!.digest !== ports.digest.digest(canonical(seed.value.graph.spec)))
-      || (seedPin !== undefined && seedPin.payload.objectRef!.digest !== ports.digest.digest(canonical(seedSnapshot(seed.value))))) {
-      return storeFail('EFK_SOURCE_PIN_DRIFT', 'session seed differs from its committed graph/policy/operation snapshot', [sessionId]);
-    }
+    const pinned = checkSessionPins(ports, exported.value, seed.value, sessionId);
+    if (!pinned.ok) return pinned;
     return project(exported.value, seed.value);
   }
-  function receive(sessionId: string, input: unknown): StoreResult<ReceiptOutcome> {
-    const state = read(sessionId);
-    if (!state.ok) return state;
+  function receive(sessionId: string, input: unknown) {
     const seed = seedOf(sessionId);
     if (!seed.ok) return seed;
-    const batch = planReceipt(ports, seed.value, state.value, input, ports.clock.now());
-    if (!batch.ok) return batch;
-    if (batch.value.disposition === 'duplicate') return storeOk({ disposition: 'duplicate', revision: state.value.revision,
-      effectId: batch.value.receipt.effectId, receiptId: batch.value.receipt.receiptId });
-    // The same reducer owns metering judgement before commit and during replay. Incomplete usage
-    // retains its reservation; conflicting evidence cannot advance the attempt/outbox. Actual
-    // overspend is committed and exposed rather than hidden by refusing its measurement.
-    const preview = project({ sessionId, epoch: state.value.epoch, protocol: state.value.protocol,
-      revision: state.value.revision + 1, effects: Object.values(state.value.effects),
-      receipts: [...Object.values(state.value.receipts), ...batch.value.receipts],
-      events: [...state.value.events, ...batch.value.events.map((e, i) => ({ ...e,
-        revision: state.value.revision + 1, sequence: (state.value.lastSequence ?? -1) + 1 + i }))] }, seed.value);
-    if (!preview.ok) return preview;
-    const conflict = preview.value.usageIssues.slice(state.value.usageIssues.length)
-      .find(e => e.code !== 'EFK_USAGE_INCOMPLETE' && e.code !== 'EFK_BUDGET_EXHAUSTED');
-    if (conflict !== undefined) return { ok: false, error: conflict };
-    const committed = commit(ports, state.value, { commandId: batch.value.events[0].causedBy,
-      expectedRevision: state.value.revision }, batch.value);
-    return committed.ok ? storeOk({ disposition: batch.value.disposition, revision: committed.value.revision,
-      effectId: batch.value.receipt.effectId, receiptId: batch.value.receipt.receiptId }) : committed;
+    return receiveReceipt(ports, seed.value, input);
   }
   async function reconcile(sessionId: string): Promise<StoreResult<ReconcileReport>> {
     const readState = read(sessionId);
@@ -81,7 +57,7 @@ export function createSessionService(ports: SessionPorts): SessionService {
     if (!current.ok) return current;
     return storeOk({ sessionId, resolved, notExecuted, unknown: current.value.unknownEffectIds });
   }
-  const service: SessionService = {
+  return {
     create(request) {
       const budget = openBudgetLedger(request.policy, request.reservePerRequest);
       if (!budget.ok) return budget;
@@ -114,46 +90,37 @@ export function createSessionService(ports: SessionPorts): SessionService {
     read, receive, reconcile,
     async step(sessionId) {
       const seed = seedOf(sessionId);
-      return seed.ok ? stepSession(ports, seed.value, service) : seed;
+      if (!seed.ok) return seed;
+      return stepSession(ports, seed.value);
     },
     pause(sessionId, request) {
       const state = read(sessionId);
-      return state.ok ? pauseSession(ports, state.value, request) : state;
+      if (!state.ok) return state;
+      return pauseSession(ports, state.value, request);
     },
     resume(sessionId, request) {
       const state = read(sessionId), seed = seedOf(sessionId);
       if (!state.ok) return state;
-      return seed.ok ? resumeSession(ports, seed.value, state.value, request) : seed;
+      if (!seed.ok) return seed;
+      return resumeSession(ports, seed.value, state.value, request);
     },
     async cancel(sessionId, request) {
       const state = read(sessionId), seed = seedOf(sessionId);
       if (!state.ok) return state;
-      return seed.ok ? cancelSession(ports, seed.value, service, state.value, request) : seed;
+      if (!seed.ok) return seed;
+      return cancelSession(ports, seed.value, state.value, request);
     },
     async evaluate(sessionId, effectId) {
       const state = read(sessionId), seed = seedOf(sessionId);
       if (!state.ok) return state;
-      return seed.ok ? evaluateSession(ports, seed.value, state.value, effectId) : seed;
+      if (!seed.ok) return seed;
+      return evaluateSession(ports, seed.value, state.value, effectId);
     },
     async observe(sessionId) {
-      const state = read(sessionId);
-      if (!state.ok) return state;
-      const observed = await ports.host.observe(sessionId);
-      if (!observed.ok) return observed;
-      const commandId = idFor(ports, 'observe', [sessionId, state.value.revision]);
-      const ref = putObject(ports, state.value, commandId, 'HostObservation', observed.value, null,
-        { actorId: 'host', kind: 'host-adapter', identityRef: null });
-      if (!ref.ok) return ref;
-      const committed = commit(ports, state.value, { commandId, expectedRevision: state.value.revision },
-        { events: [event(state.value, commandId, 'observed', 'host.observed', { objectRef: ref.value })], effects: [], receipts: [] });
-      return committed.ok ? observed : committed;
+      const seed = seedOf(sessionId);
+      if (!seed.ok) return seed;
+      return observeSession(ports, seed.value);
     },
     close: sessionId => ports.store.exportSession(sessionId),
   };
-  return service;
-}
-
-function seedSnapshot(seed: SessionSeed): unknown {
-  return { graphRef: seed.graphRef, policy: seed.policy, reservePerRequest: seed.reservePerRequest,
-    operations: seed.operations, grants: seed.grants };
 }

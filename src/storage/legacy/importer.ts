@@ -1,4 +1,4 @@
-import { closeSync, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync,
+import { closeSync, constants, copyFileSync, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync,
   realpathSync, unlinkSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
@@ -85,8 +85,17 @@ export function importLegacy(value: unknown, archiveRoot: string, importedAt: nu
         // Atomic publication without overwrite; a crash never exposes half of a JSON record.
         try { linkSync(staging, file); }
         catch (error) {
-          if ((error as NodeJS.ErrnoException).code === 'EEXIST') return duplicate(file, bundle);
-          throw error;
+          const code = (error as NodeJS.ErrnoException).code;
+          if (code === 'EEXIST') return duplicate(file, bundle);
+          if (code === 'EPERM' || code === 'EXDEV') {
+            try { copyFileSync(staging, file, constants.COPYFILE_EXCL); }
+            catch (copyError) {
+              if ((copyError as NodeJS.ErrnoException).code === 'EEXIST') return duplicate(file, bundle);
+              throw copyError;
+            }
+          } else {
+            throw error;
+          }
         }
         return { disposition: 'imported', file, archive };
       } finally { unlinkSync(staging); }

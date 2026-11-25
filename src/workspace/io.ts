@@ -1,4 +1,5 @@
 import { open, rename, mkdir, readFile, lstat, realpath, readdir, writeFile, unlink, chmod } from 'node:fs/promises';
+import { isUtf8 } from 'node:buffer';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { fail } from '../protocol/index.js';
@@ -49,9 +50,9 @@ export async function readText(root: string, relative: string): Promise<Workspac
   const file = await scopedPath(root, relative);
   if (!await exists(file)) return null;
   const bytes = await readFile(file);
+  if (!isUtf8(bytes) || bytes.includes(0)) throw new WorkspaceIOError('EFK_CAPABILITY_UNSUPPORTED', 'workspace adapter supports UTF-8 text files only');
   const content = bytes.toString('utf8');
-  if (!Buffer.from(content).equals(bytes) || content.includes('\0')) throw new WorkspaceIOError('EFK_CAPABILITY_UNSUPPORTED', 'workspace adapter supports UTF-8 text files only');
-  return { content, executable: ((await lstat(file)).mode & 0o111) !== 0 };
+  return { content, executable: process.platform === 'win32' ? false : ((await lstat(file)).mode & 0o111) !== 0 };
 }
 export async function writeText(root: string, relative: string, file: WorkspaceFile | null): Promise<void> {
   const target = await scopedPath(root, relative);

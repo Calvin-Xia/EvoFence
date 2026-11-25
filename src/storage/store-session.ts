@@ -11,19 +11,29 @@
  * `effectId`); a journal that references content the store does not hold is a gap and is refused,
  * not guessed around.
  */
-import type { AppendOutcome, AppendRequest, Effect, Event, EventDraft, ProtocolEnvelope, Receipt, StoreResult } from '../kernel/store/contracts.js';
+import type { AppendOutcome, AppendRequest, Effect, Event, EventDraft, OutboxProjection, ProtocolEnvelope, Receipt, ReplayState, StoreResult } from '../kernel/store/contracts.js';
 import { storeFail, storeOk } from '../kernel/store/contracts.js';
 import { canonical, identityDigest, type DigestPort } from '../kernel/store/identity.js';
 import { projectOutbox } from '../kernel/store/outbox.js';
 import { emptyReplayState, replay } from '../kernel/store/projection.js';
 import { uniqueEffects, uniqueIdentities } from './store-identities.js';
 
+function overlayMap<T>(base: ReadonlyMap<string, T>, additions: ReadonlyMap<string, T>): Pick<ReadonlyMap<string, T>, 'has' | 'get'> {
+  return {
+    has: (key: string) => additions.has(key) || base.has(key),
+    get: (key: string) => additions.get(key) ?? base.get(key),
+  };
+}
+
 export interface SessionRecord {
   readonly sessionId: string;
+  readonly initialEpoch: number;
   epoch: number;
   readonly protocol: ProtocolEnvelope;
   revision: number;
   lastSequence: number;
+  replayState: ReplayState;
+  outboxState: OutboxProjection;
   readonly events: Event[];
   readonly effects: Map<string, Effect>;
   readonly receipts: Map<string, Receipt>;
@@ -36,10 +46,13 @@ export interface SessionRecord {
 export function newSessionRecord(sessionId: string, epoch: number, protocol: ProtocolEnvelope): SessionRecord {
   return {
     sessionId,
+    initialEpoch: epoch,
     epoch,
     protocol,
     revision: 0,
     lastSequence: -1,
+    replayState: emptyReplayState(sessionId, epoch),
+    outboxState: { entries: [], archivedReceiptIds: [] },
     events: [],
     effects: new Map(),
     receipts: new Map(),
@@ -189,13 +202,8 @@ export function commitBatch(
     }
   }
 
-  // Pre-simulate with the same reducers the read path uses — journal replay and the outbox
-  // projection — so an accepted batch can never leave the journal unreplayable or the outbox
-  // permanently inconsistent (e.g. a non-advancing session.epoch-changed, a transition with no
-  // binding/after, a dispatched effect with no committed intention, or a receipt with no effect).
-  const produced = session.events.length === 0 ? storeOk(emptyReplayState(session.sessionId, session.epoch)) : replay(session.events);
-  if (!produced.ok) return produced;
-
+  // Pre-simulate incrementally against the committed projection and outbox state — avoiding O(E^2)
+  // re-scans while guaranteeing an accepted batch can never make the journal or outbox inconsistent.
   const batchIds = new Set<string>();
   const nextEvents: Event[] = [];
   for (let index = 0; index < drafts.length; index += 1) {
@@ -229,13 +237,16 @@ export function commitBatch(
   if (!plannedEffects.ok) return plannedEffects;
   const plannedReceipts = planReceipts(session, drafts, receipts);
   if (!plannedReceipts.ok) return plannedReceipts;
-  const simulated = replay(nextEvents, produced.value);
+  const simulated = replay(nextEvents, session.replayState);
   if (!simulated.ok) return simulated;
-  const simulatedEffects = new Map(session.effects);
-  for (const planned of plannedEffects.value.additions) simulatedEffects.set(planned.effectId, planned);
-  const simulatedReceipts = new Map(session.receipts);
-  for (const planned of plannedReceipts.value) simulatedReceipts.set(planned.receiptId, planned);
-  const simulatedOutbox = projectOutbox([...session.events, ...nextEvents], simulatedEffects, simulatedReceipts);
+  const addedEffects = new Map(plannedEffects.value.additions.map((planned) => [planned.effectId, planned]));
+  const addedReceipts = new Map(plannedReceipts.value.map((planned) => [planned.receiptId, planned]));
+  const simulatedOutbox = projectOutbox(
+    nextEvents,
+    overlayMap(session.effects, addedEffects),
+    overlayMap(session.receipts, addedReceipts),
+    session.outboxState,
+  );
   if (!simulatedOutbox.ok) return simulatedOutbox;
 
   for (const event of nextEvents) {
@@ -245,6 +256,8 @@ export function commitBatch(
   session.lastSequence += nextEvents.length;
   session.revision += 1;
   if (epochChange) session.epoch = epoch;
+  session.replayState = simulated.value;
+  session.outboxState = simulatedOutbox.value;
   for (const effect of plannedEffects.value.additions) {
     session.effects.set(effect.effectId, effect);
     session.idempotency.set(effect.idempotencyKey, effect.effectId);

@@ -12,22 +12,24 @@ const reportOf = (input, round) => scheduler.progress({
   graph: input.graph, facts: input.facts, state: round.state, now: input.now, round,
 });
 
-test('B1 — resource-free claims without live leases are explicit stalls', () => {
+test('B1 — resource-free lease-less dispatches stay in-flight while resource-declaring missing leases stall', () => {
   const first = scheduler.dispatchRound(roundInput(plainSpec(), { maxConcurrentAgents: 3 }));
+  assert.equal(reportOf(roundInput(plainSpec(), { maxConcurrentAgents: 3 }), first).status, 'dispatchable');
   for (const now of [1000, 10_000_000]) {
-    const input = roundInput(plainSpec(), { state: first.state, now });
+    const input = roundInput(plainSpec(), { state: first.state, now, maxConcurrentAgents: 3 });
     const round = scheduler.dispatchRound(input);
     const report = reportOf(input, round);
-    assert.equal(report.status, 'stalled');
-    assert.equal(report.stalls.length, 3);
-    for (const stall of report.stalls) {
-      assert.equal(stall.reason, 'claim-without-lease');
-      assert.deepEqual(stall.blockedBy, [stall.nodeId]);
-      assert.match(stall.detail, /no live lease/);
-    }
+    assert.equal(report.status, 'dispatchable');
+    assert.deepEqual(report.stalls, []);
   }
-  const input = roundInput(plainSpec(), { maxConcurrentAgents: 3 });
-  assert.equal(reportOf(input, scheduler.dispatchRound(input)).status, 'stalled');
+  const resourced = scheduler.dispatchRound(roundInput(soloWriterSpec()));
+  const unleased = { ...resourced.state, leases: scheduler.emptyLeaseTable() };
+  const input = roundInput(soloWriterSpec(), { state: unleased, now: 1050 });
+  const report = reportOf(input, scheduler.dispatchRound(input));
+  assert.equal(report.status, 'stalled');
+  assert.equal(report.stalls[0].reason, 'claim-without-lease');
+  assert.deepEqual(report.stalls[0].blockedBy, ['nW1']);
+  assert.match(report.stalls[0].detail, /no live lease/);
 });
 
 test('B1 — a lease from another epoch is not a claim liveness signal', () => {
@@ -232,29 +234,32 @@ test('n3 — missing branch facts are rejected while an explicit empty map is a 
   const facts = factsOf();
   delete facts.branches;
   const graph = compiled(joinSpec());
-  for (const action of [
-    () => scheduler.joinGate(graph, facts, 'nJ'),
+  const missing = scheduler.joinGate(graph, facts, 'nJ');
+  assert.equal(missing.ok, false);
+  assert.equal(missing.error.code, 'EFK_INVARIANT_VIOLATION');
+  assert.match(missing.error.message, /branch facts/);
+  assert.throws(
     () => scheduler.dispatchRound(roundInput(joinSpec(), { facts })),
-  ]) {
-    assert.throws(action, (error) => {
+    (error) => {
       assert.equal(error.code, 'EFK_INVARIANT_VIOLATION');
       assert.match(error.message, /branch facts/);
       return true;
-    });
-  }
-  const gate = scheduler.joinGate(graph, factsOf(), 'nJ');
-  assert.equal(gate.status, 'waiting');
-  assert.deepEqual(gate.missing, ['nA', 'nB', 'nC']);
+    },
+  );
+  const gateResult = scheduler.joinGate(graph, factsOf(), 'nJ');
+  assert.equal(gateResult.ok, true);
+  assert.equal(gateResult.value.status, 'waiting');
+  assert.deepEqual(gateResult.value.missing, ['nA', 'nB', 'nC']);
 });
 
-test('n4 — fairness prunes settled nodes and retains outstanding waiters', () => {
+test('n4 — fairness prunes settled defer streaks and preserves dispatch history', () => {
   const fairness = { deferStreak: { done: 8, waiting: 4 }, dispatches: { done: 7, waiting: 1 } };
   const next = scheduler.advanceFairness(fairness, [], [], ['waiting']);
-  assert.deepEqual(next, { deferStreak: { waiting: 4 }, dispatches: { waiting: 1 } });
+  assert.deepEqual(next, { deferStreak: { waiting: 4 }, dispatches: { done: 7, waiting: 1 } });
   assert.equal(fairness.dispatches.done, 7);
   const input = roundInput(plainSpec(), {
     fairness,
     facts: factsOf({ states: { nFirst: 'succeeded', nX: 'succeeded', nY: 'cancelled' } }),
   });
-  assert.deepEqual(scheduler.dispatchRound(input).fairness, scheduler.emptyFairness());
+  assert.deepEqual(scheduler.dispatchRound(input).fairness, { deferStreak: {}, dispatches: { done: 7, waiting: 1 } });
 });

@@ -58,6 +58,5 @@ export function advanceFairness(
   }
   const keep = new Set(frontierIds);
   for (const nodeId of Object.keys(deferStreak)) if (!keep.has(nodeId)) delete deferStreak[nodeId];
-  for (const nodeId of Object.keys(dispatches)) if (!keep.has(nodeId)) delete dispatches[nodeId];
   return { deferStreak, dispatches };
 }

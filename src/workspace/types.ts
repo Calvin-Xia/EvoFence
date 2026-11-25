@@ -32,6 +32,12 @@ export interface ApplicationRecord {
   readonly before: WorkspaceBase;
   readonly after: WorkspaceBase | null;
   readonly patchRef: ArtifactRef | null;
+  readonly callerDispatched?: boolean;
   readonly completed: { readonly receipt: Receipt; readonly evidence: ArtifactRef; readonly application: WorkspaceApplication } | null;
 }
-export interface StageRecord { readonly stage: WorkspaceStage; readonly root: string; readonly sealed: ArtifactRef | null }
+export interface StageRecord {
+  readonly stage: WorkspaceStage;
+  readonly root: string;
+  readonly sealed: ArtifactRef | null;
+  readonly modes?: Readonly<Record<string, boolean>>;
+}

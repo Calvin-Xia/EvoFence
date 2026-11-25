@@ -17,7 +17,7 @@
  *     own a second claim.
  */
 import { decode, fail } from '../../protocol/index.js';
-import { grantIsLive } from './grant.js';
+import { grantIsLive, scopeWithin } from './grant.js';
 import { stableStringify } from './usage.js';
 import {
   err,
@@ -32,6 +32,7 @@ import {
   type HostResult,
   type Instant,
   type Receipt,
+  type Scope,
 } from './types.js';
 
 /** Effects that spend a budgeted resource and therefore need a reservation before dispatch. */
@@ -41,6 +42,9 @@ const BILLABLE: readonly EffectKind[] = ['host.agent', 'host.tool', 'host.delega
 export interface VerifyContext {
   readonly grants: readonly DelegationGrant[];
   readonly now: Instant;
+  readonly currentEpoch?: number;
+  readonly revokedEpoch?: number;
+  readonly requiredScope?: Scope;
 }
 
 /**
@@ -61,15 +65,39 @@ export function verifyEffect(
   if (grant === undefined) {
     return err(fail('EFK_AUTHORITY_DENIED', `authorityRef ${effect.authorityRef} is not a known grant`, [effect.effectId]));
   }
-  if (!grantIsLive(grant, context.now)) {
+  if (!grantIsLive(grant, context.now, context.revokedEpoch)) {
+    const isRevoked = grant.revoked || (context.revokedEpoch !== undefined && context.revokedEpoch > grant.revocationEpoch);
     return err(
-      grant.revoked
+      isRevoked
         ? fail('EFK_GRANT_REVOKED', `grant ${grant.grantId} is revoked`, [effect.effectId, grant.grantId])
         : fail('EFK_GRANT_EXPIRED', `grant ${grant.grantId} expired before ${context.now}`, [effect.effectId, grant.grantId]),
     );
   }
+  if (context.currentEpoch !== undefined && effect.binding.epoch !== context.currentEpoch) {
+    return err(fail('EFK_AUTHORITY_DENIED', `effect epoch ${effect.binding.epoch} does not match session epoch ${context.currentEpoch}`, [effect.effectId]));
+  }
   if (effect.binding.epoch < grant.issuedEpoch) {
     return err(fail('EFK_AUTHORITY_DENIED', `effect epoch ${effect.binding.epoch} precedes grant epoch ${grant.issuedEpoch}`, [effect.effectId]));
+  }
+  if (context.requiredScope !== undefined && !scopeWithin(context.requiredScope, grant.scope)) {
+    return err(fail('EFK_AUTHORITY_DENIED', `grant ${grant.grantId} scope does not cover requested scope`, [effect.effectId]));
+  }
+  if (grant.scope.workspaceRef !== null && effect.binding.baseDigest !== null && grant.scope.workspaceRef.digest !== effect.binding.baseDigest) {
+    return err(fail('EFK_AUTHORITY_DENIED', `effect baseDigest differs from grant workspace locator`, [effect.effectId]));
+  }
+  if (effect.kind === 'host.activate' && effect.payload.assetRef !== null) {
+    const assetScope = (effect.payload.assetRef as { readonly scope?: Scope }).scope;
+    if (assetScope === undefined || !scopeWithin(assetScope, grant.scope)) {
+      return err(fail('EFK_AUTHORITY_DENIED', `activation asset scope exceeds grant ${grant.grantId}`, [effect.effectId]));
+    }
+  }
+  for (const lease of effect.leases) {
+    if (lease.epoch !== effect.binding.epoch || (context.currentEpoch !== undefined && lease.epoch !== context.currentEpoch)) {
+      return err(fail('EFK_LEASE_STALE', `lease ${lease.resourceId} epoch ${lease.epoch} does not match effect epoch ${effect.binding.epoch}`, [effect.effectId, lease.resourceId]));
+    }
+    if (lease.expiresAt <= context.now) {
+      return err(fail('EFK_LEASE_STALE', `lease ${lease.resourceId} expired at ${lease.expiresAt}`, [effect.effectId, lease.resourceId]));
+    }
   }
   if (BILLABLE.includes(effect.kind) && effect.reservationRef === null) {
     return err(fail('EFK_BUDGET_NOT_AUTHORIZED', `${effect.kind} is billable and needs a reservationRef`, [effect.effectId]));

@@ -171,6 +171,7 @@ export interface ReceiptOutcome {
 export interface ExportedSession {
   readonly sessionId: string;
   readonly epoch: number;
+  readonly initialEpoch?: number;
   readonly protocol: ProtocolEnvelope;
   readonly revision: number;
   readonly events: readonly Event[];

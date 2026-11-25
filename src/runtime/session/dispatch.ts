@@ -6,15 +6,17 @@ import { readArtifact, type ArtifactRef as ConsumerArtifact } from '../../kernel
 import { bindingFor } from './project.js';
 import { dispatchAdmission, planRound } from './plans.js';
 import { commit, idFor } from './journal.js';
-import type { Admission, Effect, RuntimeState, SessionPorts, SessionSeed, SessionService, StepReport, StoreResult } from './types.js';
+import { observeSession, readSession, receiveReceipt } from './operations.js';
+import type { Admission, Effect, RuntimeState, SessionPorts, SessionSeed, StepReport, StoreResult } from './types.js';
 
-export async function dispatchPending(ports: SessionPorts, seed: SessionSeed, service: SessionService,
-  sessionId: string, controlOnly = false): Promise<StoreResult<StepReport>> {
+export async function dispatchPending(ports: SessionPorts, seed: SessionSeed,
+  controlOnly = false): Promise<StoreResult<StepReport>> {
+  const sessionId = seed.sessionId;
   const attempted: string[] = [], applied: string[] = [], archived: string[] = [];
   const pending = ports.store.nextEffects(sessionId);
   if (!pending.ok) return pending;
   for (const effect of pending.value) {
-    const read = service.read(sessionId);
+    const read = readSession(ports, seed);
     if (!read.ok) return read;
     const state = read.value;
     if (effect.kind !== 'host.cancel' && (controlOnly || state.dispatchMode !== 'active')) continue;
@@ -32,7 +34,7 @@ export async function dispatchPending(ports: SessionPorts, seed: SessionSeed, se
       const decision = dispatchAdmission(state, admission, effect.reservationRef);
       if (decision.error !== null) return { ok: false, error: decision.error };
     } else if (!admission.authority.ok) return admission.authority;
-    const authorized = verifyEffect(effect, { grants: seed.grants, now });
+    const authorized = verifyEffect(effect, { grants: seed.grants, now, currentEpoch: state.epoch });
     if (!authorized.ok) return authorized;
     if (admission.authority.ok && !grantCovers(authorized.value.grant, admission.authority.value.scope, now)) {
       return storeFail('EFK_AUTHORITY_DENIED', 'effect delegation does not cover effective authority', [effect.effectId]);
@@ -48,20 +50,20 @@ export async function dispatchPending(ports: SessionPorts, seed: SessionSeed, se
     attempted.push(effect.effectId);
     const executed = await ports.host.execute(authorized.value);
     if (!executed.ok) return executed;
-    const received = service.receive(sessionId, executed.value);
+    const received = receiveReceipt(ports, seed, executed.value);
     if (!received.ok) return received;
     if (received.value.disposition === 'applied') applied.push(received.value.receiptId);
     if (received.value.disposition === 'archived') archived.push(received.value.receiptId);
   }
-  const final = service.read(sessionId);
+  const final = readSession(ports, seed);
   if (!final.ok) return final;
   return storeOk({ sessionId, revision: final.value.revision, dispatchAttempted: attempted,
     appliedReceipts: applied, archivedReceipts: archived, unknownEffectIds: final.value.unknownEffectIds });
 }
-export async function stepSession(ports: SessionPorts, seed: SessionSeed, service: SessionService): Promise<StoreResult<StepReport>> {
-  const observed = await service.observe(seed.sessionId);
+export async function stepSession(ports: SessionPorts, seed: SessionSeed): Promise<StoreResult<StepReport>> {
+  const observed = await observeSession(ports, seed);
   if (!observed.ok) return observed;
-  const read = service.read(seed.sessionId);
+  const read = readSession(ports, seed);
   if (!read.ok) return read;
   const state = read.value;
   const claims = state.scheduler.claims.map(c => ({ nodeId: c.binding.nodeId, attemptId: c.binding.attemptId, ownerClaimId: c.claimId }));
@@ -71,11 +73,18 @@ export async function stepSession(ports: SessionPorts, seed: SessionSeed, servic
   const admissions: Record<string, Admission> = {};
   for (const node of seed.graph.spec.nodes) admissions[node.nodeId] = ports.policy.inspect(seed, node, bindingFor(state, seed, node.nodeId), now);
   const commandId = idFor(ports, 'round', [seed.sessionId, state.revision]);
-  const batch = planRound(state, seed, { ...ports, now }, admissions, commandId);
+  const batch = planRound(state, seed, {
+    now,
+    leaseTtlMs: Number(ports.leaseTtlMs),
+    effectTtlMs: Number(ports.effectTtlMs),
+    maxConcurrentAgents: Number(ports.maxConcurrentAgents),
+    depth: Number(ports.depth),
+    maxDepth: Number(ports.maxDepth),
+  }, admissions, commandId);
   if (!batch.ok) return batch;
   if (batch.value.events.length > 0) {
     const written = commit(ports, state, { commandId, expectedRevision: state.revision }, batch.value);
     if (!written.ok) return written;
   }
-  return dispatchPending(ports, seed, service, seed.sessionId);
+  return dispatchPending(ports, seed);
 }

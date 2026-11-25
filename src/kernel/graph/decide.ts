@@ -68,7 +68,9 @@ function resolved(rule: DecideRule, outcome: NodeOutcome, actions: readonly Grap
   if (!outcome.ok) {
     return { rule, nodeState: 'failed', reason: outcome.reason, graphActions: actions, gap: null, violation: null };
   }
-  return { rule, nodeState: stateFromDecision(outcome.decision), reason: null, graphActions: actions, gap: null, violation: null };
+  const nodeState = stateFromDecision(outcome.decision);
+  const reason = nodeState === 'failed' ? outcome.reason : null;
+  return { rule, nodeState, reason, graphActions: actions, gap: null, violation: null };
 }
 
 /** Event A (`onOutcome`): rules A1–A6 in the frozen order, then `INV`. */
@@ -121,7 +123,7 @@ function decideOutcome(plan: DecidePlan, event: Extract<DecideEvent, { kind: 'ou
 /** Event B (`onUpstreamTerminal`): B1 (cover) before B2 (abandoned), B3 otherwise. */
 function decideUpstream(plan: DecidePlan, event: Extract<DecideEvent, { kind: 'upstream-terminal' }>): DecideResult {
   const gap = { kind: 'upstream-terminal' as const, node: event.upstreamId, at: event.seq };
-  if (hasDeclaredCover(plan.edgesTo(event.upstreamId), event.upstreamId)) {
+  if (hasDeclaredCover([...plan.edgesTo(event.upstreamId), ...plan.edgesFrom(event.upstreamId)], event.upstreamId)) {
     return { rule: 'B1', nodeState: 'waiting', reason: null, graphActions: [], gap, violation: null };
   }
   if (plan.isAbandoned(event.upstreamId)) {

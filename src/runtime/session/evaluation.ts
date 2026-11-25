@@ -36,6 +36,22 @@ export function createRuntimeTaskEvaluator(options: { readonly task: TaskContrac
           decisionRef: decision === undefined ? null : decision.payload.objectRef as unknown as ConsumerArtifact,
           gapReason: null };
       });
+      const allCandidateRefs: ConsumerArtifact[] = [
+        ...artifactRefs,
+        receiptRef as unknown as ConsumerArtifact,
+        ...branchReport.flatMap(b => [...b.artifactRefs, ...(b.decisionRef === null ? [] : [b.decisionRef])]),
+        ...options.task.acceptance.checkRefs,
+      ];
+      let privacyChecked = allCandidateRefs.length > 0;
+      for (const ref of allCandidateRefs) {
+        const authorAccess = withheldReason(ref, 'author');
+        const evalAccess = withheldReason(ref, 'evaluator');
+        if (!authorAccess.ok || !evalAccess.ok || evalAccess.value !== 'none') privacyChecked = false;
+      }
+      for (const ref of receipt.artifactRefs as unknown as ConsumerArtifact[]) {
+        const authorAccess = withheldReason(ref, 'author');
+        if (!authorAccess.ok || authorAccess.value === 'partition') privacyChecked = false;
+      }
       const report: TaskEvidenceReport = { contractRef: seed.graph.spec.taskContractRef,
         binding: receipt.binding as unknown as BindingExpectation,
         privateTestsPassed: null, requiredOutcomesMet: null, branchReport,
@@ -44,11 +60,9 @@ export function createRuntimeTaskEvaluator(options: { readonly task: TaskContrac
         runStatus: receipt.status === 'completed' ? 'completed' : receipt.status === 'unknown' ? 'unknown'
           : receipt.status === 'cancelled' ? 'cancelled' : 'incomplete',
         usageComplete: state.usageIssues.length === 0 && !state.budget.reservations.some(r => r.requestId === receipt.effectId
-          || r.requestId === state.effects[receipt.effectId].reservationRef), privacyChecked: true };
+          || r.requestId === state.effects[receipt.effectId].reservationRef), privacyChecked };
       const at = options.clock.now(), evidence: AdmittedArtifact[] = [];
-      const refs = [...report.artifactRefs, receiptRef as unknown as ConsumerArtifact,
-        ...branchReport.flatMap(b => [...b.artifactRefs, ...(b.decisionRef === null ? [] : [b.decisionRef])]),
-        ...options.task.acceptance.checkRefs];
+      const refs = allCandidateRefs;
       for (const ref of new Map(refs.map(r => [canonical(r), r])).values()) {
         const checkDefinition = options.task.acceptance.checkRefs.some(r => canonical(r) === canonical(ref));
         const expectation = checkDefinition ? { productKind: 'pre-source' as const, binding: null, schema: ref.schema }
@@ -58,7 +72,7 @@ export function createRuntimeTaskEvaluator(options: { readonly task: TaskContrac
         // Unavailable referenced bytes are an explicit acceptance gap, not successful evidence.
         if (!admitted.ok) {
           if (admitted.error.code === 'EFK_ARTIFACT_UNAVAILABLE') continue;
-          return storeFail(admitted.error.code, 'task observation admission failed');
+          return admitted;
         }
         evidence.push(...admitted.value.evidence);
       }
@@ -88,7 +102,7 @@ export async function evaluateSession(ports: SessionPorts, seed: SessionSeed, st
   if (!decoded.ok) return decoded;
   const decision = decoded.value;
   // External evaluator boundary: registered issuer, task contract and exact evidence binding.
-  if (decision.kind !== 'task' || canonical(decision.issuer) !== canonical(ports.evaluator.issuer)
+  if (decision.kind !== 'task' || canonical(decision.issuer) !== canonical(JSON.parse(JSON.stringify(ports.evaluator.issuer)))
     || canonical(decision.contractRef) !== canonical(seed.graph.spec.taskContractRef)
     || !decision.inputs.some(ref => ref.id === receiptEvent.payload.objectRef!.id && ref.digest === receiptEvent.payload.objectRef!.digest)) {
     return storeFail('EFK_DECISION_AUTHORITY_DENIED', 'decision issuer/contract/receipt does not match the registered evaluation', [decision.decisionId]);
@@ -110,8 +124,11 @@ export async function evaluateSession(ports: SessionPorts, seed: SessionSeed, st
     || canonical(report.value.contractRef) !== canonical(seed.graph.spec.taskContractRef)) {
     return storeFail('EFK_ARTIFACT_BINDING_MISMATCH', 'task evidence answers another contract/attempt', [evidence.id]);
   }
-  const outcome: NodeOutcome = { ok: receipt.status === 'completed', reason: decision.reasons.join(':') || receipt.status,
-    decision: decision.outcome as NodeOutcome['decision'] };
+  const outcome: NodeOutcome = {
+    ok: receipt.status === 'completed' && decision.outcome !== 'failed' && decision.outcome !== 'repair',
+    reason: decision.reasons.join(':') || receipt.status,
+    decision: decision.outcome as NodeOutcome['decision'],
+  };
   const judged = decide(seed.graph, { kind: 'outcome', nodeId: effect.binding.nodeId, state: 'verifying', outcome });
   if (judged.violation !== null) return { ok: false, error: judged.violation };
   const commandId = idFor(ports, 'evaluation', [effectId, decision.decisionId]);

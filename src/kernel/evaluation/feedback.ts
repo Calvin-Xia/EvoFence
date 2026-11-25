@@ -24,13 +24,24 @@ export function feedbackFor(evaluation: TaskEvaluation, audience: Audience): Sto
       repair: 'Repair the behavior against the public task contract, then request independent reevaluation.' }
       : { gapReason: gap.gapReason, repair: gap.repair, branchId: gap.branchId, refs: partition.value.visible });
   }
+  let hideOutcome = false;
   if (audience !== 'evaluator') {
     const report = withheldReason(evaluation.decision.taskEvidenceRef, audience);
     if (!report.ok) return report;
-    if (report.value !== 'none' && gaps.length === 0 && evaluation.decision.outcome !== 'completed') {
-      gaps.push({ gapReason: 'restricted-acceptance-unmet', branchId: null, refs: [],
-        repair: 'Request independent reevaluation against the public task contract.' });
+    const vis = evaluation.decision.feedbackVisibility;
+    const restrictedVisibility = vis !== 'public' && vis !== 'internal';
+    if (report.value !== 'none') {
+      if (withheld === 0) withheld += 1;
+      if (report.value === 'partition' || restrictedVisibility) {
+        hideOutcome = true;
+      }
+      if (gaps.length === 0 && (hideOutcome || evaluation.decision.outcome !== 'completed')) {
+        gaps.push({ gapReason: 'restricted-acceptance-unmet', branchId: null, refs: [],
+          repair: 'Request independent reevaluation against the public task contract.' });
+      }
+    } else if (restrictedVisibility) {
+      hideOutcome = true;
     }
   }
-  return storeOk({ outcome: evaluation.decision.outcome, gaps, withheld });
+  return storeOk({ outcome: hideOutcome ? 'unknown' : evaluation.decision.outcome, gaps, withheld });
 }

@@ -39,8 +39,36 @@ export function difference(before: unknown, after: unknown, at = '$'): readonly 
   }
   return [{ path: at, before, after }];
 }
+export interface LossReportMetrics {
+  readonly evidenceLevel: string;
+  readonly unknownAreas: string;
+  readonly upliftStatus: string;
+  readonly trialAttemptNote: string;
+  readonly unresolvedUsd: number;
+  readonly totalUsd: number;
+  readonly preregisteredEnvelopeUsd: number;
+  readonly proposedAdrs: readonly string[];
+  readonly ungraduatedTarget: string;
+}
+export interface LossReportOptions {
+  readonly metrics?: Partial<LossReportMetrics>;
+  readonly delivery?: DeliverySnapshot;
+}
+export const DEFAULT_LOSS_REPORT_METRICS: LossReportMetrics = {
+  evidenceLevel: 'native-fixture',
+  unknownAreas: 'Native multi-graph SP exports, provider-live behavior and OS/host activation remain unknown.',
+  upliftStatus: 'inconclusive',
+  trialAttemptNote: 'l4_capability_trial attempt 1 failed',
+  unresolvedUsd: 747,
+  totalUsd: 943,
+  preregisteredEnvelopeUsd: 938.4701,
+  proposedAdrs: ['adr_0001', 'adr_0004'],
+  ungraduatedTarget: 'dual-host-runtime-and-uplift has not graduated.',
+};
 /** The tracked product loss report is generated from the same executable mapping table. */
-export function renderLossReport(): string {
+export function renderLossReport(options: LossReportOptions = {}): string {
+  const m: LossReportMetrics = { ...DEFAULT_LOSS_REPORT_METRICS, ...options.metrics };
+  const rows = options.delivery !== undefined ? lossesFor(options.delivery) : mappingReport();
   const escape = (value: string) => value.replace(/\|/g, '\\|').replace(/\r\n?/g, '\n').replace(/\n/g, '<br>');
   return [
     '# SP bridge semantic mapping and loss report', '',
@@ -49,10 +77,10 @@ export function renderLossReport(): string {
     'Delivery graph and runtime graph are distinct. Imports are historical-delivery data with executable=false.',
     'Only task/context/ADR records, artifact path annotations and text contracts are converted. Artifact bytes are never read or qualified.',
     'iterates stays documentary; fallback requires explicit runtime bounds/predicate and does not order; review never grants authority.', '',
-    'Evidence: native-fixture. Native multi-graph SP exports, provider-live behavior and OS/host activation remain unknown.',
-    'Controlled capability uplift: inconclusive; l4_capability_trial attempt 1 failed; 747 / 943 USD remain unresolved; preregistered envelope 938.470100 USD.',
-    'adr_0001 / adr_0004 remain proposed; dual-host-runtime-and-uplift has not graduated.', '',
+    `Evidence: ${m.evidenceLevel}. ${m.unknownAreas}`,
+    `Controlled capability uplift: ${m.upliftStatus}; ${m.trialAttemptNote}; ${m.unresolvedUsd} / ${m.totalUsd} USD remain unresolved; preregistered envelope ${m.preregisteredEnvelopeUsd.toFixed(6)} USD.`,
+    `${m.proposedAdrs.join(' / ')} remain proposed; ${m.ungraduatedTarget}`, '',
     '| SP source | Target | Classification | Reason |', '| --- | --- | --- | --- |',
-    ...mappingReport().map(row => `| ${escape(row.source)} | ${escape(row.target)} | ${row.classification} | ${escape(row.reason)} |`), '',
+    ...rows.map(row => `| ${escape(row.source)} | ${escape(row.target)} | ${row.classification} | ${escape(row.reason)} |`), '',
   ].join('\n');
 }

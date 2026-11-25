@@ -34,7 +34,7 @@ import type {
 import { storeFail, storeOk } from '../kernel/store/contracts.js';
 import { canonical, type DigestPort } from '../kernel/store/identity.js';
 import { intendedIds, projectOutbox, reconcileIds } from '../kernel/store/outbox.js';
-import { replay } from '../kernel/store/projection.js';
+import { emptyReplayState, replay } from '../kernel/store/projection.js';
 import { commitBatch, newSessionRecord, type SessionRecord } from './store-session.js';
 import { reviveSession } from './store-recovery.js';
 
@@ -197,6 +197,7 @@ export function createMemoryEventStore(options: { readonly digest: DigestPort })
       return storeOk({
         sessionId: session.sessionId,
         epoch: session.epoch,
+        ...(session.events[0]?.type === 'session.epoch-changed' ? { initialEpoch: session.initialEpoch } : {}),
         protocol: session.protocol,
         revision: session.revision,
         events: [...session.events],
@@ -210,7 +211,9 @@ export function createMemoryEventStore(options: { readonly digest: DigestPort })
       const found = requireSession(sessionId);
       if (!found.ok) return found;
       const session = found.value;
-      const state = replay(session.events);
+      const state = session.events.length === 0
+        ? storeOk(emptyReplayState(session.sessionId, session.initialEpoch))
+        : replay(session.events, undefined, session.initialEpoch);
       if (!state.ok) return state;
       const projection = project(session);
       if (!projection.ok) return projection;

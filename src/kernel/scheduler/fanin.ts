@@ -11,7 +11,7 @@
  * every required branch succeeded — that part comes from readiness, not from here.
  */
 import { evaluateJoin } from '../graph/index.js';
-import { fail } from '../../protocol/index.js';
+import { storeFail, storeOk, type StoreResult } from '../store/index.js';
 import type { BranchEvidence, CompiledGraph, NodeFacts } from '../graph/index.js';
 
 export interface JoinGate {
@@ -23,19 +23,19 @@ export interface JoinGate {
   readonly missing: readonly string[];
 }
 
-export function joinGate(graph: CompiledGraph, facts: NodeFacts, joinId: string): JoinGate {
+export function joinGate(graph: CompiledGraph, facts: NodeFacts, joinId: string): StoreResult<JoinGate> {
   if (facts.branches === undefined) {
-    throw fail('EFK_INVARIANT_VIOLATION', `join ${joinId} requires explicit branch facts`, [joinId]);
+    return storeFail('EFK_INVARIANT_VIOLATION', `join ${joinId} requires explicit branch facts`, [joinId]);
   }
   const evaluation = evaluateJoin(graph, joinId, {
     seq: facts.seq,
     branches: facts.branches,
   });
-  return {
+  return storeOk({
     joinId,
     status: evaluation.status,
     requiredBranches: evaluation.requiredBranches,
     branchReport: evaluation.branchReport,
     missing: evaluation.branchReport.filter((branch) => branch.state !== 'succeeded').map((branch) => branch.nodeId),
-  };
+  });
 }

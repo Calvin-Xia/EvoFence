@@ -21,7 +21,7 @@ const request = (overrides = {}) => ({
   now: 0,
   revokedEpoch: 0,
   root: baseGrant(),
-  parent: baseGrant({ grantId: 'grant-parent' }),
+  parent: baseGrant({ grantId: 'grant-parent', parentGrantRef: 'grant-root' }),
   task: fixtures.scope({ readResources: ['a'] }),
   node: { nodeId: 'node-1', scope: fixtures.scope({ readResources: ['a'] }), capabilities: ['tool:read'] },
   ...overrides,
@@ -82,11 +82,11 @@ test('a revoked grant is refused when the root revocation generation advanced', 
 });
 
 test('delegation depth is decremented and cannot go below zero', () => {
-  const exhausted = deriveAuthority(request({ parent: baseGrant({ grantId: 'grant-parent', maxDelegationDepth: 0 }) }));
+  const exhausted = deriveAuthority(request({ parent: baseGrant({ grantId: 'grant-parent', parentGrantRef: 'grant-root', maxDelegationDepth: 0 }) }));
   assert.equal(exhausted.ok, false);
   assert.equal(exhausted.error.code, 'EFK_AUTHORITY_DENIED');
 
-  const derived = deriveAuthority(request({ parent: baseGrant({ grantId: 'grant-parent', maxDelegationDepth: 2 }) }));
+  const derived = deriveAuthority(request({ parent: baseGrant({ grantId: 'grant-parent', parentGrantRef: 'grant-root', maxDelegationDepth: 2 }) }));
   assert.equal(derived.ok, true);
   assert.equal(derived.value.maxDelegationDepth, 1);
 });

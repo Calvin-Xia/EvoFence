@@ -62,15 +62,26 @@ function denyGraphPath(file: string): void {
     reject('EFK_AUTHORITY_DENIED', 'SP truth directories are forbidden, even for reads');
   }
 }
-function nonLinkChain(file: string): void {
-  const parent = path.dirname(file);
-  if (parent !== file) nonLinkChain(parent);
-  if (lstatSync(file).isSymbolicLink()) reject('EFK_AUTHORITY_DENIED', 'symlink/junction paths are forbidden');
+function nonLinkChain(file: string, boundaryRoot: string): void {
+  const target = path.resolve(file);
+  const base = path.resolve(boundaryRoot);
+  if (lstatSync(base).isSymbolicLink()) reject('EFK_AUTHORITY_DENIED', 'symlink/junction paths are forbidden');
+  const relative = path.relative(base, target);
+  if (relative === '') return;
+  if (relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) {
+    reject('EFK_AUTHORITY_DENIED', 'symlink/junction path escapes authorized root');
+  }
+  let cursor = base;
+  for (const part of relative.split(path.sep)) {
+    if (part === '' || part === '.') continue;
+    cursor = path.join(cursor, part);
+    if (lstatSync(cursor).isSymbolicLink()) reject('EFK_AUTHORITY_DENIED', 'symlink/junction paths are forbidden');
+  }
 }
 /** Real path of the deepest existing ancestor with the not-yet-existing tail re-appended.
  *  Both sides of a containment check must be resolved: an 8.3 short name (`CALVIN~1`) makes the
  *  requested path and the real root differ textually without the path actually escaping the root.
- *  Symlinked or junction ancestors never reach here — nonLinkChain refuses them first. */
+ *  Symlinked or junction paths inside the authorized scope never reach here — nonLinkChain refuses them. */
 function resolvedForm(target: string): string {
   const tail: string[] = [];
   for (let head = target; ;) {
@@ -86,17 +97,39 @@ function resolvedForm(target: string): string {
 function ignored(relative: string, rule: string): boolean {
   // Conservative positive-rule matching: negations never authorize graph-state access.
   const clean = rule.replace(/^\//, '').replace(/\/$/, '');
-  if (/[\[\]\\]/.test(clean)) reject('EFK_AUTHORITY_DENIED', 'unsupported ignore pattern requires an explicit clean snapshot scope');
   let expression = '';
   for (let i = 0; i < clean.length; i++) {
     const char = clean[i];
-    if (char === '*' && clean[i + 1] === '*') {
+    if (char === '\\') {
+      if (i + 1 >= clean.length) reject('EFK_AUTHORITY_DENIED', 'unsupported ignore pattern requires an explicit clean snapshot scope');
+      expression += clean[++i].replace(/[.+^${}()|[\]\\]/g, '\\$&');
+    } else if (char === '[') {
+      let j = i + 1;
+      let negate = false;
+      if (j < clean.length && (clean[j] === '!' || clean[j] === '^')) {
+        negate = true;
+        j++;
+      }
+      if (j < clean.length && clean[j] === ']') j++;
+      while (j < clean.length && clean[j] !== ']') {
+        if (clean[j] === '\\' && j + 1 < clean.length) j++;
+        j++;
+      }
+      if (j >= clean.length) reject('EFK_AUTHORITY_DENIED', 'unsupported ignore pattern requires an explicit clean snapshot scope');
+      const inner = clean.slice(i + 1 + (negate ? 1 : 0), j);
+      if (inner.length === 0 || inner.includes('/')) {
+        reject('EFK_AUTHORITY_DENIED', 'unsupported ignore pattern requires an explicit clean snapshot scope');
+      }
+      const body = inner.replace(/([\\[\]])/g, '\\$1');
+      expression += negate ? `(?!/)[^${body}]` : `(?!/)([${body}])`;
+      i = j;
+    } else if (char === '*' && clean[i + 1] === '*') {
       i++;
       if (clean[i + 1] === '/') { expression += '(?:.*/)?'; i++; }
       else expression += '.*';
     } else if (char === '*') expression += '[^/]*';
     else if (char === '?') expression += '[^/]';
-    else expression += char.replace(/[.+^${}()|]/g, '\\$&');
+    else expression += char.replace(/[.+^${}()|\]]/g, '\\$&');
   }
   return new RegExp((rule.startsWith('/') || clean.includes('/') ? '^' : '(^|/)') +
     expression + '($|/)').test(relative);
@@ -106,7 +139,7 @@ export function checkedPath(file: string, scope: FileScope, output: boolean): st
   denyGraphPath(file); denyGraphPath(scope.root);
   if (!path.isAbsolute(file) || !path.isAbsolute(scope.root)) reject('EFK_AUTHORITY_DENIED', 'absolute explicit paths required');
   return external(() => {
-    nonLinkChain(scope.root);
+    nonLinkChain(scope.root, scope.root);
     const root = realpathSync.native(scope.root), logical = path.resolve(file);
     // Judge containment on resolved forms. Comparing the real root against an unresolved child
     // path rejects every path under an 8.3 short name — which is how the Windows CI runner spells
@@ -116,7 +149,7 @@ export function checkedPath(file: string, scope: FileScope, output: boolean): st
     if (relative === '' || relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) {
       reject('EFK_AUTHORITY_DENIED', 'path escapes the explicitly authorized root');
     }
-    nonLinkChain(output ? path.dirname(logical) : logical);
+    nonLinkChain(output ? path.dirname(logical) : logical, scope.root);
     denyGraphPath(resolved);
     // Read only ignore files within the explicit scope, never discover a graph/workspace.
     // Include ancestor policies so choosing an ignored subdirectory as root cannot bypass denial.

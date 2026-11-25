@@ -19,16 +19,31 @@ function receiptTransitions(state: RuntimeState, receipt: Receipt, commandId: st
     before = after;
   };
   // Host outcomes only reach verifying; only the registered evaluator can grant success.
-  if (receipt.status === 'unknown') { move('unknown'); }
-  else if (receipt.status === 'cancelled' || receipt.status === 'not-executed') {
-    if (before !== 'pending' && before !== 'ready' && before !== 'cancelling') {
-      if (before === 'unknown') move('verifying');
+  if (receipt.status === 'unknown') {
+    move('unknown');
+  } else if (receipt.status === 'cancelled') {
+    if (before === 'succeeded' || before === 'failed' || before === 'cancelled') return events;
+    if (before !== null && before !== 'pending' && before !== 'ready' && before !== 'waiting' && before !== 'cancelling') {
       move('cancelling');
     }
     move('cancelled');
+  } else if (receipt.status === 'not-executed') {
+    if (before === 'succeeded' || before === 'failed' || before === 'cancelled') return events;
+    if (state.dispatchMode === 'cancelling' || state.dispatchMode === 'cancelled' || before === 'cancelling') {
+      if (before !== null && before !== 'pending' && before !== 'ready' && before !== 'waiting' && before !== 'cancelling') {
+        move('cancelling');
+      }
+      move('cancelled');
+    } else if (before === 'leased' || before === 'running' || before === 'unknown' || before === 'ready') {
+      move('pending');
+    }
   } else if (before === 'leased' || before === 'running' || before === 'unknown') {
     if (before === 'leased') move('running');
-    move('verifying');
+    if (receipt.status === 'completed') {
+      move('verifying');
+    } else {
+      move('verifying');
+    }
   }
   return events;
 }

@@ -5,9 +5,10 @@ import { grantCovers } from '../host-port/index.js';
 import { bindingFor, currentAttemptOf, nodeStateOf } from './project.js';
 import { commit, event, idFor, priorCommand, putObject, transition } from './journal.js';
 import { dispatchPending } from './dispatch.js';
+import { readSession } from './operations.js';
 import { notExecutedReceipt } from './receipts.js';
 import type { CancelReport, CancelRequest, CommandOutcome, Effect, EventDraft, PauseRequest, Receipt,
-  ResumeRequest, RuntimeState, SessionPorts, SessionSeed, SessionService, StoreResult } from './types.js';
+  ResumeRequest, RuntimeState, SessionPorts, SessionSeed, StoreResult } from './types.js';
 
 export function pauseSession(ports: SessionPorts, state: RuntimeState, request: PauseRequest): StoreResult<CommandOutcome> {
   const content = { kind: 'session.pause', ...request };
@@ -33,7 +34,7 @@ export function resumeSession(ports: SessionPorts, seed: SessionSeed, state: Run
     event(state, request.commandId, 'resume', 'session.resumed', { objectRef: request.manifestRef }, request.epoch),
   ], effects: [], receipts: [] }, request.epoch);
 }
-export async function cancelSession(ports: SessionPorts, seed: SessionSeed, service: SessionService,
+export async function cancelSession(ports: SessionPorts, seed: SessionSeed,
   state: RuntimeState, request: CancelRequest): Promise<StoreResult<CancelReport>> {
   const content = { kind: 'session.cancel', ...request };
   const prior = priorCommand(ports, state, request, content);
@@ -44,9 +45,10 @@ export async function cancelSession(ports: SessionPorts, seed: SessionSeed, serv
     const events = [event(state, request.commandId, 'cancel', 'session.cancel-requested', { objectRef: ref.value })];
     const effects: Effect[] = [], receipts: Receipt[] = [];
     const active: Effect[] = [];
+    const stopped = new Set<string>();
     for (const entry of state.outbox.entries) {
       const effect = state.effects[entry.effectId];
-      if (effect.reservationRef === null || entry.state === 'resolved') continue;
+      if (entry.state === 'resolved' || effect.kind === 'host.cancel') continue;
       if (entry.state === 'intended') {
         // Journal proof: no dispatch claim exists, so this effect spent nothing and needs no host call.
         const receipt = notExecutedReceipt(ports, effect, 'journal-unclaimed');
@@ -54,14 +56,19 @@ export async function cancelSession(ports: SessionPorts, seed: SessionSeed, serv
         if (!receiptRef.ok) return receiptRef;
         events.push(event(state, request.commandId, `unused:${receipts.length}`, 'receipt.applied',
           { binding: effect.binding, objectRef: receiptRef.value, effectId: effect.effectId }));
-        events.push(transition(state, request.commandId, `stop:${receipts.length}`, effect.binding,
-          nodeStateOf(state, effect.binding.nodeId, effect.binding.attemptOrdinal), 'cancelled'));
+        const key = `${effect.binding.nodeId}#${effect.binding.attemptOrdinal}`;
+        if (!stopped.has(key)) {
+          stopped.add(key);
+          events.push(transition(state, request.commandId, `stop:${receipts.length}`, effect.binding,
+            nodeStateOf(state, effect.binding.nodeId, effect.binding.attemptOrdinal), 'cancelled'));
+        }
         receipts.push(receipt);
       } else active.push(effect);
     }
     for (const node of seed.graph.spec.nodes) {
       const slot = seed.graph.spec.nodes.indexOf(node);
       const attempt = currentAttemptOf(state, node.nodeId);
+      if (stopped.has(`${node.nodeId}#${attempt}`)) continue;
       const before = nodeStateOf(state, node.nodeId, attempt);
       if (before === null || before === 'pending' || before === 'ready' || before === 'waiting') {
         events.push(transition(state, request.commandId, `unstarted:${slot}`, bindingFor(state, seed, node.nodeId), before, 'cancelled'));
@@ -94,9 +101,9 @@ export async function cancelSession(ports: SessionPorts, seed: SessionSeed, serv
     const committed = commit(ports, state, request, { events, effects, receipts });
     if (!committed.ok) return committed;
   }
-  const dispatched = await dispatchPending(ports, seed, service, state.sessionId, true);
+  const dispatched = await dispatchPending(ports, seed, true);
   if (!dispatched.ok) return dispatched;
-  const read = service.read(state.sessionId);
+  const read = readSession(ports, seed);
   if (!read.ok) return read;
   const confirmed = read.value.cancellation === 'confirmed';
   return storeOk({ ...dispatched.value, status: confirmed ? 'cancelled' : 'unknown',

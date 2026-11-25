@@ -123,7 +123,7 @@ export function budgetSnapshot(ledger: BudgetLedger): BudgetSnapshot {
     requestCount: ledger.requestCount,
     outstandingCount: ledger.reservations.length,
     exhausted:
-      (remainingMicros !== null && remainingMicros <= 0) ||
+      (remainingMicros !== null && remainingMicros < ledger.reservePerRequest) ||
       ledger.requestCount >= ledger.maxRequests ||
       ledger.reservations.length >= ledger.maxConcurrentRequests,
   };

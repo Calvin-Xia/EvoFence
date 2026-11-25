@@ -9,6 +9,11 @@
 export { createMemoryEventStore, type MemoryEventStore } from './memory-event-store.js';
 export { createMemorySnapshotStore, type MemorySnapshotStore } from './memory-snapshot-store.js';
 export { createMemoryArtifactStore } from './memory-artifact-store.js';
+export { createSqliteEventStore, type SqliteEventStore, type SqliteStoreOptions } from './sqlite-event-store.js';
+export {
+  createSqliteArtifactStore, createSqliteSnapshotStore, createSqliteStorage,
+  type SqliteArtifactStore, type SqliteSnapshotStore, type SqliteStorage,
+} from './sqlite-stores.js';
 export { intendedIds, projectOutbox, reconcileIds } from '../kernel/store/outbox.js';
 export { replay, verifyProjection, emptyReplayState } from '../kernel/store/projection.js';
 export { canonical, identityDigest, type DigestPort } from '../kernel/store/identity.js';

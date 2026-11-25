@@ -35,8 +35,21 @@ export function claimFor(binding: Binding, claimedAt: Instant): Claim {
   return { claimId: claimIdFor(binding), binding, claimedAt };
 }
 
-export function findClaim(claims: readonly Claim[], nodeId: string): Claim | undefined {
-  return [...claims].sort(compareClaims).find((claim) => claim.binding.nodeId === nodeId);
+export function findClaim(
+  claims: readonly Claim[],
+  nodeId: string,
+  attemptOrdinal?: number,
+  epoch?: number,
+): Claim | undefined {
+  return [...claims]
+    .sort(compareClaims)
+    .reverse()
+    .find(
+      (claim) =>
+        claim.binding.nodeId === nodeId &&
+        (attemptOrdinal === undefined || claim.binding.attemptOrdinal === attemptOrdinal) &&
+        (epoch === undefined || claim.binding.epoch === epoch),
+    );
 }
 
 /** Stable attempt order, independent of store row order and the host locale. */

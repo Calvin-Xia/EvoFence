@@ -1,7 +1,7 @@
 /** Journal-only reducer. It reads no clock/port and executes no effect. */
 import { normalizeUsage, openBudgetLedger, releaseUnspent, reserve, settle, usageIdentity } from '../../kernel/policy/index.js';
 import { asInstant, fail } from '../../protocol/index.js';
-import { claimFor } from '../../kernel/scheduler/index.js';
+import { claimFor, emptyFairness, type FairnessState } from '../../kernel/scheduler/index.js';
 import { emptyReplayState, intendedIds, projectOutbox, reconcileIds, replay, storeOk } from '../../kernel/store/index.js';
 import type { ExportedSession, StoreResult } from '../../kernel/store/index.js';
 import type { Binding, Effect, Event, RuntimeState, SessionSeed } from './types.js';
@@ -16,11 +16,12 @@ export function initialState(session: Omit<ExportedSession, 'requests'>, seed: S
   const first = session.events[0];
   const epoch = first === undefined ? session.epoch : first.type === 'session.epoch-changed' ? first.epoch - 1 : first.epoch;
   return storeOk({
-    ...emptyReplayState(session.sessionId, epoch), protocol: session.protocol, cancellation: 'none',
+    ...emptyReplayState(session.sessionId, epoch), protocol: session.protocol, cancellation: 'none', evolution: 'enabled',
     attempts: {}, effects: index(session.effects, e => e.effectId), receipts: index(session.receipts, r => r.receiptId),
     resourceModes: Object.fromEntries(seed.graph.spec.resourcePolicy.map(r => [r.resourceId, r.mode])),
     events: [], outbox: { entries: [], archivedReceiptIds: [] }, budget: budget.value, usageIssues: [],
-    appliedInvocations: [], invocationEffects: {}, scheduler: { revision: 0, claims: [], leases: { grants: [], nextFencingToken: 1 } },
+    appliedInvocations: [], invocationEffects: {},
+    scheduler: { revision: 0, claims: [], leases: { grants: [], nextFencingToken: 1 }, fairness: emptyFairness() },
     intents: [], unknownEffectIds: [], staleEffectIds: [], archivedReceiptIds: [],
   });
 }
@@ -36,11 +37,32 @@ export function reduce(state: RuntimeState, event: Event): StoreResult<RuntimeSt
   const invocations = new Set(state.appliedInvocations);
   const invocationEffects = { ...state.invocationEffects };
   const attempts = { ...state.attempts };
+  const previousFairness = state.scheduler.fairness ?? emptyFairness();
+  const deferStreak: Record<string, number> = { ...previousFairness.deferStreak };
+  const dispatches: Record<string, number> = { ...previousFairness.dispatches };
+  const evolution: RuntimeState['evolution'] =
+    event.type === 'host.observed' && event.payload.changedIds.includes('evolution:disabled')
+      ? 'disabled'
+      : state.evolution;
   if (event.type === 'node.transition') {
     const binding = event.payload.binding as Binding;
     attempts[binding.nodeId] = Math.max(attempts[binding.nodeId] ?? 0, binding.attemptOrdinal);
+    if (event.payload.after === 'succeeded' || event.payload.after === 'failed' || event.payload.after === 'cancelled') {
+      delete deferStreak[binding.nodeId];
+    }
   }
   if (event.type === 'effect.intended') {
+    const intendedBinding = event.payload.binding as Binding;
+    const alreadyIntendedInRevision = state.events.some(e => e.revision === event.revision && e.type === 'effect.intended');
+    if (!alreadyIntendedInRevision) {
+      for (const entry of state.nodeStates) {
+        if (entry.nodeId !== intendedBinding.nodeId && (entry.state === 'pending' || entry.state === 'ready')) {
+          deferStreak[entry.nodeId] = (deferStreak[entry.nodeId] ?? 0) + 1;
+        }
+      }
+    }
+    dispatches[intendedBinding.nodeId] = (dispatches[intendedBinding.nodeId] ?? 0) + 1;
+    deferStreak[intendedBinding.nodeId] = 0;
     const effect = state.effects[event.payload.effectId as string];
     if (effect.reservationRef !== null) {
       const next = reserve(budget, { requestId: effect.reservationRef, role: 'worker', parentRequestId: null });
@@ -87,9 +109,10 @@ export function reduce(state: RuntimeState, event: Event): StoreResult<RuntimeSt
   }
   const committedIds = new Set(outbox.value.entries.map(e => e.effectId));
   const unresolved = new Set(outbox.value.entries.filter(e => e.state !== 'resolved').map(e => e.effectId));
-  const executionEffects = Object.values(state.effects).filter(e => committedIds.has(e.effectId) && e.reservationRef !== null);
+  const executionEffects = Object.values(state.effects).filter(e => committedIds.has(e.effectId) && (e.reservationRef !== null || e.leases.length > 0));
   const allLeases = executionEffects.flatMap(e => e.leases);
   const active = executionEffects.filter(e => unresolved.has(e.effectId));
+  const fairness: FairnessState = { deferStreak, dispatches };
   const scheduler = {
     revision: replayed.value.revision,
     claims: active.map(e => claimFor(e.binding, asInstant(e.deadline))),
@@ -97,12 +120,13 @@ export function reduce(state: RuntimeState, event: Event): StoreResult<RuntimeSt
       grants: active.flatMap(e => e.leases.map(lease => ({ ...lease, expiresAt: asInstant(lease.expiresAt), mode: state.resourceModes[lease.resourceId] }))),
       nextFencingToken: Math.max(0, ...allLeases.map(l => l.fencingToken)) + 1,
     },
+    fairness,
   };
   const unconfirmed = outbox.value.entries.some(e => e.state === 'unknown' && state.effects[e.effectId].kind === 'host.cancel');
   const cancellation = replayed.value.dispatchMode === 'cancelled' ? 'confirmed'
     : replayed.value.dispatchMode === 'cancelling' ? unconfirmed ? 'unconfirmed' : 'requested' : 'none';
   return storeOk({ ...state, ...replayed.value, events, outbox: outbox.value, budget, attempts,
-    usageIssues, invocationEffects, appliedInvocations: [...invocations].sort(), intents, staleEffectIds, scheduler, cancellation,
+    usageIssues, invocationEffects, appliedInvocations: [...invocations].sort(), intents, staleEffectIds, scheduler, cancellation, evolution,
     unknownEffectIds: reconcileIds(outbox.value), archivedReceiptIds: outbox.value.archivedReceiptIds });
 }
 export function project(session: Omit<ExportedSession, 'requests'>, seed: SessionSeed): StoreResult<RuntimeState> {
@@ -119,7 +143,13 @@ export function nodeStateOf(state: RuntimeState, nodeId: string, attempt: number
   return state.nodeStates.find(e => e.nodeId === nodeId && e.attemptOrdinal === attempt)?.state ?? null;
 }
 export function bindingFor(state: RuntimeState, seed: SessionSeed, nodeId: string, attempt = currentAttemptOf(state, nodeId)): Binding {
+  const op = seed.operations[nodeId];
+  const argRef = op?.payload.argumentsRef as { readonly binding?: { readonly baseDigest?: unknown } | null } | null | undefined;
+  const argDigest = typeof argRef?.binding?.baseDigest === 'string' ? argRef.binding.baseDigest : null;
+  const grantRef = seed.grants.find(g => g.scope.workspaceRef !== null)?.scope.workspaceRef;
+  const grantDigest = grantRef !== undefined && grantRef !== null && typeof grantRef.digest === 'string' ? grantRef.digest : null;
+  const workspaceDigest = argDigest !== null ? argDigest : grantDigest;
   return { sessionId: state.sessionId, hostSessionId: null, graph: seed.graphRef, nodeId,
     attemptId: `node${seed.graph.spec.nodes.findIndex(n => n.nodeId === nodeId)}:a${attempt}:e${state.epoch}`,
-    attemptOrdinal: attempt, epoch: state.epoch, baseDigest: null };
+    attemptOrdinal: attempt, epoch: state.epoch, baseDigest: workspaceDigest };
 }

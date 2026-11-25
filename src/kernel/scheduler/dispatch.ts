@@ -22,7 +22,7 @@
  */
 import { reserve, settle } from '../policy/index.js';
 import type { BudgetLedger, BudgetTransition, RequestRole } from '../policy/index.js';
-import { classifyClaim, liveAttemptClaims } from './activity.js';
+import { liveAttemptClaims } from './activity.js';
 import { claimFor, claimIdFor, recordClaim } from './claim.js';
 import { advanceFairness, orderFrontier } from './fairness.js';
 import { computeFrontier, dispatchableEntries } from './frontier.js';
@@ -167,8 +167,6 @@ export function dispatchRound(input: DispatchInput): DispatchRound {
 
   let state = input.state;
   let budget = input.budget;
-  // Lease-less launches reserve only this round's dispatch slots; they do not become live claims.
-  let pendingUnleased = 0;
   const decisions: DispatchDecision[] = [];
   const dispatched: string[] = [];
   const deferred: string[] = [];
@@ -181,7 +179,7 @@ export function dispatchRound(input: DispatchInput): DispatchRound {
         entry,
         declarations,
         live,
-        liveAttemptClaims(frontier, state, input.now).length + pendingUnleased,
+        liveAttemptClaims(frontier, state, input.now, input.graph).length,
         input.maxConcurrentAgents,
         input.depth,
         input.maxDepth,
@@ -216,7 +214,6 @@ export function dispatchRound(input: DispatchInput): DispatchRound {
     budget = reservation.ledger;
     const claim = claimFor(binding, input.now);
     state = recordClaim({ ...state, leases: leaseAttempt.leases }, claim);
-    if (classifyClaim(claim, state.leases, input.now) !== 'live') pendingUnleased += 1;
     dispatched.push(entry.nodeId);
     decisions.push({
       nodeId: entry.nodeId,

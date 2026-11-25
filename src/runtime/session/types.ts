@@ -32,6 +32,7 @@ export interface RuntimeState {
   readonly lastSequence: number | null;
   readonly dispatchMode: DispatchMode;
   readonly cancellation: 'none' | 'requested' | 'confirmed' | 'unconfirmed';
+  readonly evolution: 'enabled' | 'disabled';
   readonly attempts: Readonly<Record<string, number>>;
   readonly nodeStates: readonly NodeStateEntry[];
   readonly effects: Readonly<Record<string, Effect>>;
@@ -53,6 +54,7 @@ export interface PlannedBatch {
   readonly events: readonly EventDraft[];
   readonly effects: readonly Effect[];
   readonly receipts: readonly Receipt[];
+  readonly evolution?: 'enabled' | 'disabled';
 }
 export interface SessionCommand { readonly commandId: string; readonly expectedRevision: number }
 export interface PauseRequest extends SessionCommand { readonly reason: string }

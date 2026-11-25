@@ -20,12 +20,19 @@ import { storeFail, storeOk } from './contracts.js';
 /** Derive the outbox from the journal plus the committed effect/receipt content it references. */
 export function projectOutbox(
   events: readonly Event[],
-  effects: ReadonlyMap<string, Effect>,
-  receipts: ReadonlyMap<string, Receipt>,
+  effects: Pick<ReadonlyMap<string, Effect>, 'has' | 'get'>,
+  receipts: Pick<ReadonlyMap<string, Receipt>, 'has' | 'get'>,
+  seed?: OutboxProjection,
 ): StoreResult<OutboxProjection> {
   const order: string[] = [];
   const entries = new Map<string, OutboxEntryProjection>();
-  const archivedReceiptIds: string[] = [];
+  const archivedReceiptIds: string[] = seed === undefined ? [] : [...seed.archivedReceiptIds];
+  if (seed !== undefined) {
+    for (const entry of seed.entries) {
+      order.push(entry.effectId);
+      entries.set(entry.effectId, entry);
+    }
+  }
 
   for (const event of events) {
     switch (event.type) {

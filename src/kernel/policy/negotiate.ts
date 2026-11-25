@@ -173,7 +173,15 @@ export function negotiate(input: NegotiationInput): PolicyResult<NegotiationResu
       if (!alternativeMeets(candidate, requirement, task, manifest)) continue;
       technicallyMet = true;
       const approval = approvedByAlternative.get(candidate.alternativeId);
-      if (candidate.approvalRef !== null && approval !== undefined) {
+      if (
+        candidate.approvalRef !== null &&
+        approval !== undefined &&
+        approval.id === candidate.approvalRef.id &&
+        approval.digest === candidate.approvalRef.digest &&
+        approval.schema.name === candidate.approvalRef.schema.name &&
+        approval.schema.version === candidate.approvalRef.schema.version &&
+        approval.schema.digest === candidate.approvalRef.schema.digest
+      ) {
         chosen = candidate;
         chosenApproval = approval;
         break;

@@ -11,7 +11,7 @@
  */
 import { consumable } from './artifacts.js';
 import { decide, evaluateJoin, type BranchFacts } from './decide.js';
-import type { ArtifactRef, CompiledGraph, DecideRule, Gap, NodeState } from './types.js';
+import type { ArtifactRef, Binding, CompiledGraph, DecideRule, Gap, NodeState } from './types.js';
 
 /** Current holder counts for one named resource. `abandoned` holders have no release path. */
 export interface HolderCount {
@@ -30,6 +30,8 @@ export interface NodeFacts {
   readonly seq: number;
   /** Branch facts for join evaluation; absent branches count as missing. */
   readonly branches?: ReadonlyMap<string, BranchFacts>;
+  /** Current attempt bindings per node id so claim lookup matches `(nodeId, attemptOrdinal, epoch)`. */
+  readonly bindings?: ReadonlyMap<string, Binding>;
 }
 
 export type Readiness =

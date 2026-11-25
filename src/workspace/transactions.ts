@@ -45,7 +45,12 @@ export function transactionOperations(options: WorkspaceOptions, instance: strin
     const projected = store.outbox(effect.binding.sessionId);
     if (!projected.ok) return projected;
     const entry = projected.value.entries.find(e => e.effectId === effect.effectId)!;
-    if (entry.state !== 'intended') return storeFail('EFK_EFFECT_NON_IDEMPOTENT_RETRY', 'claimed workspace effect must reconcile, never reapply', [effect.effectId]);
+    const dispatchedEvent = linked.value.events.find(e => e.type === 'effect.dispatched' && e.payload.effectId === effect.effectId);
+    const callerDispatched = entry.state === 'dispatched' && !await exists(recordPath(options, key))
+      && dispatchedEvent !== undefined && !dispatchedEvent.causedBy.startsWith('wc:');
+    if (entry.state !== 'intended' && !callerDispatched) {
+      return storeFail('EFK_EFFECT_NON_IDEMPOTENT_RETRY', 'claimed workspace effect must reconcile, never reapply', [effect.effectId]);
+    }
     const lock = await acquireLock(driver.controlDir, 'writer.lock', instance, key);
     if (!lock.ok) return lock;
     active.add(key);
@@ -61,13 +66,15 @@ export function transactionOperations(options: WorkspaceOptions, instance: strin
         const permitted = checkScope(scope, c.path, 'write', options.resourcePaths); if (!permitted.ok) return permitted;
       }
       const fenced = await fence(authorized); if (!fenced.ok) return fenced;
-      const fresh = journal(authorized); if (!fresh.ok) return fresh;
-      const claimed = store.dispatchEffect(effect.binding.sessionId, { expectedRevision: fresh.value.revision,
-        epoch: fresh.value.epoch, effectId: effect.effectId, claimId: `wc:${key.slice(0, 48)}` });
-      if (!claimed.ok) return claimed;
+      if (!callerDispatched) {
+        const fresh = journal(authorized); if (!fresh.ok) return fresh;
+        const claimed = store.dispatchEffect(effect.binding.sessionId, { expectedRevision: fresh.value.revision,
+          epoch: fresh.value.epoch, effectId: effect.effectId, claimId: `wc:${key.slice(0, 48)}` });
+        if (!claimed.ok) return claimed;
+      }
       release = false;
       await mkdir(path.join(driver.controlDir, 'applications'), { recursive: true });
-      record = { key, authorized, operation, before, after: null, patchRef, completed: null };
+      record = { key, authorized, operation, before, after: null, patchRef, ...(callerDispatched ? { callerDispatched: true } : {}), completed: null };
       await atomicJSON(recordPath(options, key), record);
       await options.checkpoint?.('claimed');
       const after = await driver.prepare(before, target.files, key, options.checkpoint);

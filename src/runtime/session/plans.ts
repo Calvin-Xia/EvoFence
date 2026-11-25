@@ -6,7 +6,9 @@ import { storeFail, storeOk } from '../../kernel/store/index.js';
 import type { BranchFacts, NodeFacts, ArtifactRef as GraphArtifact } from '../../kernel/graph/index.js';
 import { bindingFor, currentAttemptOf, nodeStateOf } from './project.js';
 import { event, transition } from './journal.js';
-import type { Admission, Effect, EventDraft, PlannedBatch, RoundPlan, RuntimeState, SessionSeed, StoreResult } from './types.js';
+import type { Admission, Binding, Effect, EventDraft, PlannedBatch, RoundPlan, RuntimeState, SessionSeed, StoreResult } from './types.js';
+import type { ErrorEnvelope } from '../../protocol/index.js';
+import { fail } from '../../protocol/index.js';
 
 export function factsFor(state: RuntimeState, seed: SessionSeed, now: RoundPlan['now']): NodeFacts {
   const states: NodeFacts['states'] = new Map(seed.graph.spec.nodes.flatMap(n => {
@@ -16,7 +18,9 @@ export function factsFor(state: RuntimeState, seed: SessionSeed, now: RoundPlan[
   const applied = new Set(state.events.filter(e => e.type === 'receipt.applied').map(e => e.payload.objectRef!.id));
   const artifacts = new Map<string, GraphArtifact | null>();
   const branches = new Map<string, BranchFacts>();
+  const bindings = new Map<string, Binding>();
   for (const node of seed.graph.spec.nodes) {
+    bindings.set(node.nodeId, bindingFor(state, seed, node.nodeId));
     const matching = Object.values(state.receipts).filter(r => applied.has(r.receiptId)
       && r.binding.nodeId === node.nodeId && r.binding.attemptOrdinal === currentAttemptOf(state, node.nodeId));
     const refs = [...new Map(matching.flatMap(r => r.artifactRefs).map(r => [r.id, r])).values()] as GraphArtifact[];
@@ -31,7 +35,7 @@ export function factsFor(state: RuntimeState, seed: SessionSeed, now: RoundPlan[
     const counts = holders.get(lease.resourceId) ?? { active: 0, abandoned: 0 };
     holders.set(lease.resourceId, { active: counts.active + 1, abandoned: counts.abandoned });
   }
-  return { states, artifacts, holders, branches, seq: state.lastSequence ?? 0 };
+  return { states, artifacts, holders, branches, bindings, seq: state.lastSequence ?? 0 };
 }
 export function dispatchAdmission(state: RuntimeState, input: Admission, reservedRequest: string | null = null): ReturnType<typeof policyDecide> {
   const applied = new Set(state.events.filter(e => e.type === 'receipt.applied').map(e => e.payload.objectRef!.id));
@@ -55,15 +59,37 @@ export function planRound(state: RuntimeState, seed: SessionSeed, plan: RoundPla
     state.attempts[node.nodeId] !== undefined || !seed.graph.edgesTo(node.nodeId).some(edge =>
       edge.from !== edge.to && (edge.type === 'route' || edge.type === 'repair' || edge.type === 'fallback'))) } };
   const frontier = computeFrontier(schedulable, facts, state.scheduler);
-  for (const entry of frontier.filter(e => e.disposition === 'dispatchable')) {
+  const dispatchable = frontier.filter(e => e.disposition === 'dispatchable');
+  const admittedNodes = new Set<string>();
+  const rejectedNodes = new Set<string>();
+  const degradedNodes: string[] = [];
+  let firstError: ErrorEnvelope | null = null;
+  for (const entry of dispatchable) {
     const decision = dispatchAdmission(state, admissions[entry.nodeId]);
-    if (decision.error !== null) return { ok: false, error: decision.error };
-    if (seed.operations[entry.nodeId] === undefined) {
-      return storeFail('EFK_CAPABILITY_UNSUPPORTED', `node ${entry.nodeId} has no injected execution operation`, [entry.nodeId]);
+    if (decision.error !== null) {
+      rejectedNodes.add(entry.nodeId);
+      if (firstError === null) firstError = decision.error;
+      continue;
     }
+    if (seed.operations[entry.nodeId] === undefined) {
+      rejectedNodes.add(entry.nodeId);
+      if (firstError === null) {
+        firstError = fail('EFK_CAPABILITY_UNSUPPORTED', `node ${entry.nodeId} has no injected execution operation`, [entry.nodeId]);
+      }
+      continue;
+    }
+    admittedNodes.add(entry.nodeId);
+    if (decision.evolution === 'disabled') degradedNodes.push(entry.nodeId);
   }
-  const round = dispatchRound({ graph: schedulable, facts, state: state.scheduler, budget: state.budget,
-    fairness: emptyFairness(), bindingFor: id => bindingFor(state, seed, id), ...plan });
+  if (dispatchable.length > 0 && admittedNodes.size === 0 && firstError !== null) {
+    return { ok: false, error: firstError };
+  }
+  const dispatchGraph = rejectedNodes.size === 0
+    ? schedulable
+    : { ...schedulable, spec: { ...schedulable.spec, nodes: schedulable.spec.nodes.filter(n => !rejectedNodes.has(n.nodeId)) } };
+  const round = dispatchRound({ graph: dispatchGraph, facts, state: state.scheduler, budget: state.budget,
+    fairness: state.scheduler.fairness === undefined ? emptyFairness() : state.scheduler.fairness,
+    bindingFor: id => bindingFor(state, seed, id), ...plan });
   const events: EventDraft[] = [];
   const effects: Effect[] = [];
   for (const entry of frontier) {
@@ -77,6 +103,13 @@ export function planRound(state: RuntimeState, seed: SessionSeed, plan: RoundPla
       const changedIds = [...new Set([entry.nodeId, ...(entry.readiness.state === 'waiting' ? [entry.readiness.gap.node] : [])])];
       events.push(transition(state, commandId, `gap:${slot}`, binding, entry.state, entry.readiness.state, { changedIds }));
     }
+  }
+  const evolution: 'enabled' | 'disabled' = degradedNodes.length > 0 || state.evolution === 'disabled' ? 'disabled' : 'enabled';
+  if (degradedNodes.length > 0 && state.evolution !== 'disabled') {
+    events.push(event(state, commandId, 'degrade', 'host.observed', {
+      binding: bindingFor(state, seed, degradedNodes[0]),
+      changedIds: ['evolution:disabled', ...degradedNodes],
+    }));
   }
   for (const decision of round.decisions) {
     if (decision.verdict !== 'dispatch') continue;
@@ -96,5 +129,5 @@ export function planRound(state: RuntimeState, seed: SessionSeed, plan: RoundPla
     events.push(event(state, commandId, `intended:${slot}`, 'effect.intended', { binding, effectId: effect.effectId }));
     effects.push(effect);
   }
-  return storeOk({ events, effects, receipts: [] });
+  return storeOk({ events, effects, receipts: [], ...(evolution === 'disabled' ? { evolution } : {}) });
 }
