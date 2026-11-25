@@ -9,10 +9,6 @@ export function refName(ref: string): DefName {
   return ref.slice('#/$defs/'.length) as DefName;
 }
 
-export function resolveRef(ref: string): Def | undefined {
-  return (DEFS as Readonly<Record<string, Def | undefined>>)[refName(ref)];
-}
-
 export function versionErrorFromFailure(
   keyword: string | undefined,
   message: string,
@@ -31,6 +27,7 @@ export function findNestedProtocolError(
   at: string,
   topName: DefName,
   validateSpec: (sub: Def, item: unknown, path: string, depth: number) => { keyword: string; message: string } | null,
+  resolveDef: (ref: string) => Def | undefined,
   depth = 0,
 ): ErrorEnvelope | null {
   if (depth > MAX_SCAN_DEPTH || value === undefined) return null;
@@ -44,9 +41,9 @@ export function findNestedProtocolError(
       if (err.code === 'EFK_PROTOCOL_UNSUPPORTED' || at === `${topName}.protocol`) return err;
       return null;
     }
-    const target = resolveRef(spec.$ref);
+    const target = resolveDef(spec.$ref);
     if (target !== undefined) {
-      const err = findNestedProtocolError(target, value, at, topName, validateSpec, depth + 1);
+      const err = findNestedProtocolError(target, value, at, topName, validateSpec, resolveDef, depth + 1);
       if (err !== null) return err;
     }
   }
@@ -54,13 +51,13 @@ export function findNestedProtocolError(
   if (spec.anyOf !== undefined && value !== null && typeof value === 'object') {
     const nonNull = spec.anyOf.filter((branch) => branch.type !== 'null');
     if (nonNull.length === 1) {
-      return findNestedProtocolError(nonNull[0], value, at, topName, validateSpec, depth + 1);
+      return findNestedProtocolError(nonNull[0], value, at, topName, validateSpec, resolveDef, depth + 1);
     }
   }
 
   if (Array.isArray(value) && spec.items !== undefined) {
     for (let i = 0; i < value.length; i += 1) {
-      const err = findNestedProtocolError(spec.items, value[i], `${at}[${i}]`, topName, validateSpec, depth + 1);
+      const err = findNestedProtocolError(spec.items, value[i], `${at}[${i}]`, topName, validateSpec, resolveDef, depth + 1);
       if (err !== null) return err;
     }
     return null;
@@ -70,12 +67,12 @@ export function findNestedProtocolError(
     const record = value as Record<string, unknown>;
     if (spec.properties !== undefined) {
       if (Object.hasOwn(spec.properties, 'protocol') && Object.hasOwn(record, 'protocol')) {
-        const err = findNestedProtocolError(spec.properties.protocol, record.protocol, `${at}.protocol`, topName, validateSpec, depth + 1);
+        const err = findNestedProtocolError(spec.properties.protocol, record.protocol, `${at}.protocol`, topName, validateSpec, resolveDef, depth + 1);
         if (err !== null) return err;
       }
       for (const [key, sub] of Object.entries(spec.properties)) {
         if (key === 'protocol' || !Object.hasOwn(record, key)) continue;
-        const err = findNestedProtocolError(sub, record[key], `${at}.${key}`, topName, validateSpec, depth + 1);
+        const err = findNestedProtocolError(sub, record[key], `${at}.${key}`, topName, validateSpec, resolveDef, depth + 1);
         if (err !== null) return err;
       }
     }
@@ -83,7 +80,7 @@ export function findNestedProtocolError(
       const known = new Set(Object.keys(spec.properties ?? {}));
       for (const [key, item] of Object.entries(record)) {
         if (known.has(key)) continue;
-        const err = findNestedProtocolError(spec.additionalProperties, item, `${at}.${key}`, topName, validateSpec, depth + 1);
+        const err = findNestedProtocolError(spec.additionalProperties, item, `${at}.${key}`, topName, validateSpec, resolveDef, depth + 1);
         if (err !== null) return err;
       }
     }

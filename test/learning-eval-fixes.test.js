@@ -128,7 +128,7 @@ function makeEnv(nowValue = 20) {
     const rec = {
       protocol, decisionId: `${kind}-${++ordinal}`, kind, outcome, inputs: rev.candidate.contentRefs,
       contractRef: null, taskEvidenceRef: null,
-      evaluationReceiptRef: evalBundle?.ref ?? null, activationReceiptRef: activationRef,
+      evaluationReceiptRef: kind === 'activation' ? null : (evalBundle?.ref ?? null), activationReceiptRef: activationRef,
       evaluatorVersion: kind === 'candidate' ? 'eval/1' : 'l4-promotion/1', evaluationProtocolRef: protocolRef,
       reasons: [], evidenceRefs: [], feedbackVisibility: 'internal', issuer,
       capabilityJudgement: kind === 'candidate' ? evalBundle.judgement : null,

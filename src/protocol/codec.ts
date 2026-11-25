@@ -15,7 +15,7 @@
  * do not re-check the same field.
  */
 import type { Def } from './defs.js';
-import { checkSemanticVariant, findNestedProtocolError, refName, resolveRef, versionErrorFromFailure } from './constraints.js';
+import { checkSemanticVariant, findNestedProtocolError, refName, versionErrorFromFailure } from './constraints.js';
 import { fail, type ErrorEnvelope } from './errors.js';
 import { DEFS, type DefName } from './objects/index.js';
 import type { Decoded } from './types.js';
@@ -64,6 +64,10 @@ function canonical(value: unknown): string {
  * table has no recursive definition today, so this is a guard rail rather than a live limit.
  */
 const MAX_VALIDATION_DEPTH = 64;
+
+function resolveRef(ref: string): Def | undefined {
+  return (DEFS as Readonly<Record<string, Def | undefined>>)[refName(ref)];
+}
 
 function validateObject(spec: Def, value: unknown, at: string, depth: number): Failure | null {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
@@ -256,7 +260,7 @@ export function decode<K extends DefName>(name: K, value: unknown): Validated<K>
   // An envelope carries its version pair under `protocol`, and `SCHEMAS.md §3` S02 makes an unknown
   // pair a protocol error wherever it appears (including nested envelopes). Run that gate first so
   // callers never have to remember an ordering.
-  const nestedError = findNestedProtocolError(DEFS[name], value, name, name, validate);
+  const nestedError = findNestedProtocolError(DEFS[name], value, name, name, validate, resolveRef);
   if (nestedError !== null) return { ok: false, error: nestedError };
   const failure = validate(DEFS[name], value, name);
   if (failure !== null) return { ok: false, error: fail('EFK_SCHEMA_INVALID', failure.message) };
