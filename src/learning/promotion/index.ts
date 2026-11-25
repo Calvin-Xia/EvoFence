@@ -1,2 +1,2 @@
 export type * from './types.js';
-export { createPromotionService } from './service.js';
+export { createPromotionService, baseSnapshotForPointer } from './service.js';

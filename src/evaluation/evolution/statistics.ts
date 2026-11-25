@@ -69,36 +69,46 @@ export function statistics(pairs: readonly Pair[], mve: number, seed: number, re
   const jackknife: number[] = [];
   const repoIds = [...new Set(pairs.map(p => p.sample.repoId))].sort();
   for (const repo of repoIds) {
-    let value = 0, defined = true;
+    let value = 0;
     for (const s of strata) {
-      const rows = s.rows.filter(p => p.sample.repoId !== repo);
-      if (rows.length === 0) { defined = false; break; }
+      const remaining = s.rows.filter(p => p.sample.repoId !== repo);
+      // Singleton strata contribute 0 variance in the stratified bootstrap; hold their stratum mean fixed.
+      const rows = remaining.length === 0 ? s.rows : remaining;
       value += s.weight * rows.reduce((a, p) => a + difference(p), 0) / rows.length;
     }
-    if (defined) jackknife.push(value);
+    jackknife.push(value);
   }
   let bca95: Statistics['bca95'] = null;
-  if (jackknife.length === repoIds.length && jackknife.length > 1 && se > 0) {
+  if (jackknife.length > 1 && se > 0) {
     const jackMean = jackknife.reduce((a, b) => a + b, 0) / jackknife.length;
     const deviations = jackknife.map(x => jackMean - x), squared = deviations.reduce((a, x) => a + x * x, 0);
-    if (squared > 0) {
-      const acceleration = deviations.reduce((a, x) => a + x ** 3, 0) / (6 * squared ** 1.5);
-      const rank = (bootstrap.filter(x => x < delta).length + 0.5 * bootstrap.filter(x => x === delta).length) / replicates;
-      const z0 = inverseNormal(Math.max(0.5 / replicates, Math.min(1 - 0.5 / replicates, rank)));
-      const adjusted = (p: number): number => {
-        const z = z0 + inverseNormal(p);
-        return normalCdf(z0 + z / (1 - acceleration * z));
-      };
-      const sorted = [...bootstrap].sort((a, b) => a - b);
-      bca95 = [quantile(sorted, adjusted(0.025)), quantile(sorted, adjusted(0.975))];
-    }
+    const acceleration = squared > 0 ? deviations.reduce((a, x) => a + x ** 3, 0) / (6 * squared ** 1.5) : 0;
+    const rank = (bootstrap.filter(x => x < delta).length + 0.5 * bootstrap.filter(x => x === delta).length) / replicates;
+    const z0 = inverseNormal(Math.max(0.5 / replicates, Math.min(1 - 0.5 / replicates, rank)));
+    const adjusted = (p: number): number => {
+      const z = z0 + inverseNormal(p);
+      const denom = 1 - acceleration * z;
+      if (denom <= 0) return z >= 0 ? 1 : 0;
+      return normalCdf(z0 + z / denom);
+    };
+    const sorted = [...bootstrap].sort((a, b) => a - b);
+    bca95 = [quantile(sorted, adjusted(0.025)), quantile(sorted, adjusted(0.975))];
   }
   const pi = (n01 + n10) / n;
   const discordant = n01 + n10;
   let probability = 2 ** -discordant, tail = probability;
   for (let k = 1; k <= Math.min(n01, n10); k++) { probability *= (discordant - k + 1) / k; tail += probability; }
+  const rawVar = Math.max(0, pi - delta * delta);
+  const pairVar = se > 0 ? n * se * se : rawVar;
+  const conditionalPower = plannedN <= 0 || (pi === 0 && se === 0)
+    ? null
+    : n >= plannedN
+      ? (se > 0 ? ((delta - mve) / se >= 1.960 ? 1 : 0) : (delta > mve ? 1 : 0))
+      : pairVar > 0
+        ? normalCdf(Math.sqrt(plannedN / (plannedN - n)) * ((delta - mve) / Math.sqrt(pairVar / plannedN) - 1.960))
+        : (delta > mve ? 1 : 0);
   return { n, n01, n10, delta, se, zMve: se > 0 ? (delta - mve) / se : null, bca95,
-    conditionalPower: pi > 0 ? 1 - normalCdf(1.960 - (delta - mve) / Math.sqrt(pi / plannedN)) : null, bootstrapDigest,
-    exactMcNemarP: Math.min(1, 2 * tail), scoreNullSe: pi >= mve * mve ? Math.sqrt((pi - mve * mve) / n) : null,
+    conditionalPower, bootstrapDigest,
+    exactMcNemarP: Math.min(1, 2 * tail), scoreNullSe: pi >= Math.abs(mve) ? Math.sqrt((pi - mve * mve) / n) : null,
     bcaMvePositive: bca95 === null ? null : bca95[0] >= mve };
 }

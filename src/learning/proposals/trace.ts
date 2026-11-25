@@ -1,8 +1,8 @@
 import { readArtifact, withheldReason } from '../../kernel/artifacts/index.js';
 import { canonical, storeFail, storeOk } from '../../kernel/store/index.js';
 import { immutable } from '../assets/identity.js';
-import type { Experience, ExperiencePattern, PatternFacet, ProposalLimits, ProposalPorts, ProposalResult,
-  TraceEvent, TraceSelection, VisibleTrace } from './types.js';
+import type { Experience, ExperiencePattern, ObservationContext, PatternFacet, ProposalLimits, ProposalPorts,
+  ProposalResult, TraceEvent, TraceSelection, VisibleTrace } from './types.js';
 
 export const utf8Bytes = (text: string): number => new TextEncoder().encode(text).length;
 export function validateLimits(limits: ProposalLimits): ProposalResult<ProposalLimits> {
@@ -14,21 +14,126 @@ export function validateLimits(limits: ProposalLimits): ProposalResult<ProposalL
   }
   return storeOk(limits);
 }
-/** Only operational observations are projected. Messages, result bodies and terminal verdicts have no path out. */
-function observation(row: Record<string, unknown>): { facet: PatternFacet; outcome: 'success' | 'failure'; label: string } | null {
-  if (row.type === 'check' && typeof row.label === 'string' && Number.isSafeInteger(row.code)) {
-    return { facet: 'visible-check', outcome: row.code === 0 ? 'success' : 'failure', label: row.label };
-  }
-  if (row.type === 'fatal') return { facet: 'session-recovery', outcome: 'failure', label: 'driver-failed' };
-  if (row.type === 'same-session-recovery') return { facet: 'session-recovery', outcome: 'success', label: 'continuity-observed' };
-  if (row.type === 'native-usage' && typeof row.complete === 'boolean' && typeof row.poolRecorded === 'boolean') {
-    return { facet: 'usage-completeness', outcome: row.complete && row.poolRecorded ? 'success' : 'failure', label: 'usage-recorded' };
-  }
-  if (row.type === 'native-abort-ack' && typeof row.receiptStatus === 'string') {
-    return { facet: 'cancel-confirmation', outcome: row.receiptStatus === 'cancelled' ? 'success' : 'failure', label: 'receipt-confirmation' };
+
+const RESTRICTED_VISIBILITY = new Set(['private', 'held-out', 'final']);
+const RESTRICTED_PARTITION = new Set(['held-out', 'final']);
+const SENSITIVE_TEXT = /secret|credential|password|api[_-]?key|token[=: _-]|bearer\s+\S+|sk-[a-z0-9-]+|holdout|held[-_ ]out|private[_-]|final[_-]|FINAL_SENTINEL|:\/\/[^\s/@]*:[^\s/@]*@/gi;
+
+function hasRestrictedClassification(value: unknown): boolean {
+  if (value === null || typeof value !== 'object') return false;
+  if (Array.isArray(value)) return value.some(hasRestrictedClassification);
+  const record = value as Record<string, unknown>;
+  if (typeof record.visibility === 'string' && RESTRICTED_VISIBILITY.has(record.visibility)) return true;
+  if (typeof record.partition === 'string' && RESTRICTED_PARTITION.has(record.partition)) return true;
+  return Object.values(record).some(hasRestrictedClassification);
+}
+
+function sanitizeText(value: unknown, maxChars: number): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim().replace(/\s+/g, ' ');
+  if (trimmed.length === 0) return null;
+  const scrubbed = trimmed.replace(SENSITIVE_TEXT, '[redacted]');
+  const chars = Array.from(scrubbed);
+  if (chars.length <= maxChars) return scrubbed;
+  if (maxChars <= 3) return chars.slice(0, maxChars).join('');
+  return `${chars.slice(0, maxChars - 3).join('')}...`;
+}
+
+function firstString(record: Record<string, unknown>, keys: readonly string[], maxChars: number): string | null {
+  for (const key of keys) {
+    const clean = sanitizeText(record[key], maxChars);
+    if (clean !== null) return clean;
   }
   return null;
 }
+
+function extractContext(row: Record<string, unknown>, maxTextChars: number, defaults: Partial<ObservationContext> = {}): ObservationContext | null {
+  const fieldBound = Math.min(128, maxTextChars);
+  const summaryBound = Math.min(512, maxTextChars);
+  const errObj = row.error !== null && typeof row.error === 'object' && !Array.isArray(row.error)
+    ? row.error as Record<string, unknown> : null;
+  const errorCode = firstString(row, ['errorCode'], fieldBound) ??
+    (errObj ? firstString(errObj, ['code'], fieldBound) : null) ??
+    (typeof row.code === 'string' ? sanitizeText(row.code, fieldBound) : null) ??
+    defaults.errorCode ?? null;
+  const exitCode = Number.isSafeInteger(row.code) ? (row.code as number) :
+    Number.isSafeInteger(row.exitCode) ? (row.exitCode as number) : (defaults.exitCode ?? null);
+  const checkName = firstString(row, ['checkName', 'check'], fieldBound) ?? defaults.checkName ?? null;
+  const toolName = firstString(row, ['toolName', 'tool'], fieldBound) ?? defaults.toolName ?? null;
+  const phase = firstString(row, ['phase', 'stage', 'step'], fieldBound) ?? defaults.phase ?? null;
+  const summary = firstString(row, ['summary', 'reason', 'message', 'detail', 'stopReason', 'stderr'], summaryBound) ??
+    (errObj ? firstString(errObj, ['message'], summaryBound) : null) ?? defaults.summary ?? null;
+  if (errorCode === null && exitCode === null && checkName === null && toolName === null && phase === null && summary === null) {
+    return null;
+  }
+  return { errorCode, exitCode, checkName, toolName, phase, summary };
+}
+
+function inferOutcome(row: Record<string, unknown>): 'success' | 'failure' | null {
+  if (row.outcome === 'success' || row.outcome === 'failure') return row.outcome;
+  if (typeof row.ok === 'boolean') return row.ok ? 'success' : 'failure';
+  if (Number.isSafeInteger(row.code)) return row.code === 0 ? 'success' : 'failure';
+  if (row.status === 'completed' || row.status === 'succeeded') return 'success';
+  if (row.status === 'failed' || row.status === 'error') return 'failure';
+  return null;
+}
+
+/** Operational observations + bounded privacy-checked context. Terminal results/verdicts stay excluded. */
+function observation(row: Record<string, unknown>, maxTextChars: number): {
+  facet: PatternFacet; outcome: 'success' | 'failure'; label: string; context: ObservationContext | null;
+} | null {
+  const fieldBound = Math.min(128, maxTextChars);
+  if (row.type === 'check' && typeof row.label === 'string' && Number.isSafeInteger(row.code)) {
+    const checkName = sanitizeText(row.checkName, fieldBound) ?? sanitizeText(row.label, fieldBound);
+    return {
+      facet: 'visible-check', outcome: row.code === 0 ? 'success' : 'failure', label: row.label,
+      context: extractContext(row, maxTextChars, { checkName, exitCode: row.code as number }),
+    };
+  }
+  if (row.type === 'fatal') {
+    return { facet: 'session-recovery', outcome: 'failure', label: 'driver-failed', context: extractContext(row, maxTextChars) };
+  }
+  if (row.type === 'same-session-recovery') {
+    return { facet: 'session-recovery', outcome: 'success', label: 'continuity-observed', context: extractContext(row, maxTextChars) };
+  }
+  if (row.type === 'native-usage' && typeof row.complete === 'boolean' && typeof row.poolRecorded === 'boolean') {
+    return {
+      facet: 'usage-completeness', outcome: row.complete && row.poolRecorded ? 'success' : 'failure',
+      label: 'usage-recorded', context: extractContext(row, maxTextChars),
+    };
+  }
+  if (row.type === 'native-abort-ack' && typeof row.receiptStatus === 'string') {
+    return {
+      facet: 'cancel-confirmation', outcome: row.receiptStatus === 'cancelled' ? 'success' : 'failure',
+      label: 'receipt-confirmation', context: extractContext(row, maxTextChars, { summary: sanitizeText(row.receiptStatus, fieldBound) }),
+    };
+  }
+  if (row.type === 'tool' || row.type === 'tool-call' || row.type === 'tool-result') {
+    const outcome = inferOutcome(row);
+    if (outcome !== null) {
+      const toolName = firstString(row, ['toolName', 'tool', 'label'], fieldBound);
+      const label = toolName ?? 'tool';
+      return { facet: 'tool-execution', outcome, label, context: extractContext(row, maxTextChars, { toolName }) };
+    }
+  }
+  if (row.type === 'phase' || row.type === 'stage') {
+    const outcome = inferOutcome(row);
+    if (outcome !== null) {
+      const phase = firstString(row, ['phase', 'stage', 'label'], fieldBound);
+      const label = phase ?? 'phase';
+      return { facet: 'phase-execution', outcome, label, context: extractContext(row, maxTextChars, { phase }) };
+    }
+  }
+  if (row.type === 'error') {
+    const toolName = firstString(row, ['toolName', 'tool'], fieldBound);
+    const phase = firstString(row, ['phase', 'stage'], fieldBound);
+    const facet: PatternFacet = toolName ? 'tool-execution' : phase ? 'phase-execution' : 'session-recovery';
+    const label = firstString(row, ['errorCode', 'label'], fieldBound) ?? 'runtime-error';
+    return { facet, outcome: 'failure', label, context: extractContext(row, maxTextChars, { toolName, phase }) };
+  }
+  return null;
+}
+
 export function extractExperience(
   selections: readonly TraceSelection[], limits: ProposalLimits, at: number, ports: ProposalPorts,
 ): ProposalResult<Experience> {
@@ -70,14 +175,18 @@ export function extractExperience(
       }
       if (row === null || typeof row !== 'object' || Array.isArray(row)) return storeFail('EFK_SCHEMA_INVALID', 'trace event must be an object');
       const record = row as Record<string, unknown>;
-      if (['private', 'held-out', 'final'].includes(record.visibility as string) || ['held-out', 'final'].includes(record.partition as string)) {
+      if (hasRestrictedClassification(record)) {
         return storeFail('EFK_PRIVACY_VIOLATION', 'trace contains a restricted event');
       }
-      const observed = observation(record); if (observed === null) continue;
+      const observed = observation(record, limits.maxTextChars); if (observed === null) continue;
       if (observed.label.length > limits.maxTextChars) return storeFail('EFK_SCHEMA_INVALID', 'event label exceeds limit');
-      events.push({ facet: observed.facet, label: observed.label, link: { traceId: selection.ref.id,
-        traceDigest: selection.ref.digest, line: index + 1, eventDigest: ports.digest.digest(lines[index]),
-        type: record.type as string, outcome: observed.outcome } });
+      events.push({
+        facet: observed.facet, label: observed.label, context: observed.context,
+        link: {
+          traceId: selection.ref.id, traceDigest: selection.ref.digest, line: index + 1,
+          eventDigest: ports.digest.digest(lines[index]), type: record.type as string, outcome: observed.outcome,
+        },
+      });
     }
     traces.push({ ...selection, totalLines: lines.length, events });
   }
@@ -85,10 +194,22 @@ export function extractExperience(
   for (const trace of traces) for (const event of trace.events) {
     const key = canonical({ scope: trace.scope, facet: event.facet });
     const previous = groups.get(key);
-    const pattern = previous === undefined ? { patternId: ports.digest.digest(key), scope: trace.scope,
-      facet: event.facet, successes: [], failures: [] } : previous;
-    groups.set(key, { ...pattern, [event.link.outcome === 'success' ? 'successes' : 'failures']:
-      [...(event.link.outcome === 'success' ? pattern.successes : pattern.failures), event.link] });
+    const pattern: ExperiencePattern = previous === undefined ? {
+      patternId: ports.digest.digest(key), scope: trace.scope,
+      facet: event.facet, successes: [], failures: [], failureContexts: [],
+    } : previous;
+    if (event.link.outcome === 'success') {
+      groups.set(key, { ...pattern, successes: [...pattern.successes, event.link] });
+    } else {
+      const ctx = event.context ?? { errorCode: null, exitCode: null, checkName: null, toolName: null, phase: null, summary: null };
+      const failureContexts = pattern.failureContexts ?? [];
+      const nextContexts = failureContexts.length < limits.maxEvents ? [...failureContexts, {
+        line: event.link.line, eventDigest: event.link.eventDigest,
+        label: sanitizeText(event.label, Math.min(128, limits.maxTextChars)) ?? event.label.slice(0, limits.maxTextChars),
+        ...ctx,
+      }] : failureContexts;
+      groups.set(key, { ...pattern, failures: [...pattern.failures, event.link], failureContexts: nextContexts });
+    }
   }
   if (groups.size > limits.maxPatterns) return storeFail('EFK_SCHEMA_INVALID', 'pattern limit exceeded');
   const material = { traces, patterns: [...groups.values()].sort((a, b) => a.patternId < b.patternId ? -1 : 1), limits };

@@ -19,17 +19,35 @@ export interface QualitySignal {
   readonly value: number;
   readonly measuredAt: number;
 }
+export interface ActiveSessionBinding {
+  readonly sessionId?: string;
+  readonly hostSessionId: string;
+  readonly assets: readonly AssetRef[];
+}
+export interface SessionInvalidationEvent {
+  readonly requestId: string;
+  readonly hostSessionId: string;
+  readonly sessionId: string | null;
+  readonly pointerId: string | null;
+  readonly root: AssetRef;
+  readonly invalidatedAssets: readonly AssetRef[];
+  readonly reasons: readonly string[];
+  readonly at: number;
+}
 export interface MonitorInput {
   readonly requestId: string;
   readonly asset: AssetRef;
   readonly context: QualificationContext;
   readonly ruleId: string;
   readonly signalRefs: readonly ArtifactRef[];
+  readonly sessionRuleIds?: Readonly<Record<string, string>>;
+  readonly activeSessions?: readonly ActiveSessionBinding[];
 }
 export interface Cancellation {
   readonly promotionId: string;
   readonly effectId: string | null;
   readonly hostSessionId: string;
+  readonly ruleId?: string;
   readonly status: 'not-executed' | 'needed' | 'requested' | 'observed' | 'settled';
   readonly outcomeRef: ArtifactRef | null;
   readonly reconciliationRef: ArtifactRef | null;
@@ -39,6 +57,7 @@ export interface RestorePlan {
   readonly targetPromotionId: string | null;
   readonly targetSnapshot: ArtifactRef | null;
   readonly rollbackId: string;
+  readonly ruleId?: string;
 }
 export interface RevocationRecord {
   readonly requestId: string;
@@ -47,11 +66,13 @@ export interface RevocationRecord {
   readonly root: AssetRef;
   readonly context: QualificationContext;
   readonly ruleId: string;
+  readonly sessionRuleIds?: Readonly<Record<string, string>>;
   readonly reasons: readonly string[];
   readonly affected: readonly AssetRef[];
   readonly evidenceRef: ArtifactRef;
   readonly cancellations: readonly Cancellation[];
   readonly restores: readonly RestorePlan[];
+  readonly invalidatedSessions?: readonly SessionInvalidationEvent[];
   readonly status: 'pending' | 'complete';
   readonly error: ErrorEnvelope | null;
 }
@@ -65,6 +86,7 @@ export interface RevocationPorts {
   policy(asset: AssetRef): StoreResult<QualityPolicy>;
   /** The owning runtime supplies the effect with its current grant, epoch and lease. */
   restoreEffect(record: PromotionRecord): StoreResult<Effect>;
+  readonly onSessionInvalidated?: (event: SessionInvalidationEvent) => void | Promise<void>;
 }
 export interface OrdinaryTaskView {
   readonly versions: readonly ActivatedVersion[];

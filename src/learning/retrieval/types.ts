@@ -10,16 +10,40 @@ export interface RetrievalBudget {
   /** Nonnegative complete-packet token delta relative to the same base execution. */
   readonly maxAddedTokens: number;
 }
+export interface AssetUsageStats {
+  readonly asset: AssetIdentity;
+  readonly retrievedCount: number;
+  readonly usedCount: number;
+  readonly ignoredCount: number;
+  readonly lastDisposition: 'used' | 'ignored' | null;
+  readonly lastReason: string | null;
+  readonly updatedAt: number;
+}
+export interface FeedbackSnapshot {
+  readonly version: 1;
+  readonly entries: readonly AssetUsageStats[];
+}
+export interface FeedbackStore {
+  get(asset: AssetIdentity): AssetUsageStats | undefined;
+  list(): readonly AssetUsageStats[];
+  record(asset: AssetIdentity, disposition: 'used' | 'ignored', reason: string, at?: number, retrieved?: boolean): AssetUsageStats;
+  recordRetrieved(asset: AssetIdentity, at?: number): AssetUsageStats;
+  snapshot(): FeedbackSnapshot;
+}
 /** Local candidate-building parameters, not a new protocol DTO or activation receipt. */
 export interface RetrievalInput {
   readonly registry: RegistrySnapshot;
-  readonly candidates: readonly AssetRef[];
+  readonly candidates?: readonly AssetRef[];
   readonly context: QualificationContext;
   readonly taskContract: unknown;
   readonly role: ContextRole;
-  /** Base plan excludes asset content. nodeInputRefs declares all permitted candidate inputs. */
+  /** Base plan excludes asset content. When materials is omitted or autoHydrate=true, admitted refs hydrate automatically. */
   readonly baseInputs: ContextInputs;
-  readonly materials: readonly ContextArtifact[];
+  readonly materials?: readonly ContextArtifact[];
+  readonly autoHydrate?: boolean;
+  readonly requireActive?: boolean;
+  readonly query?: string;
+  readonly feedback?: FeedbackStore | readonly AssetUsageStats[];
   readonly window: WindowBudget;
   readonly budget: RetrievalBudget;
 }
@@ -37,6 +61,7 @@ export interface RetrievalAttribution {
   readonly contentTokens: number | null;
   readonly entryIds: readonly string[];
   readonly feedbackReason: string | null;
+  readonly score?: number;
 }
 export interface RetrievalCost {
   readonly basis: 'injected-tokenizer-estimate';

@@ -1,11 +1,31 @@
 import { canonical, storeFail, storeOk } from '../../kernel/store/index.js';
 import { immutable } from '../assets/identity.js';
 import { utf8Bytes } from './trace.js';
-import type { CandidateDraft, CandidateSpec, Experience, GenerationAccounting, ProposalPorts, ProposalResult } from './types.js';
+import type { CandidateDraft, CandidateSpec, Experience, ExperiencePattern, FailureSummary, GenerationAccounting, ProposalPorts, ProposalResult } from './types.js';
 
 function text(value: unknown, experience: Experience): boolean {
   return typeof value === 'string' && value.trim().length > 0 && value.length <= experience.limits.maxTextChars;
 }
+
+function clamp(value: string, maxChars: number): string {
+  if (value.length <= maxChars) return value;
+  if (maxChars <= 3) return value.slice(0, maxChars);
+  return `${value.slice(0, maxChars - 3)}...`;
+}
+
+function describeFailure(pattern: ExperiencePattern): string {
+  const first: FailureSummary | undefined = pattern.failureContexts?.[0];
+  if (first === undefined) return pattern.facet;
+  const parts: string[] = [];
+  if (first.checkName) parts.push(`check=${first.checkName}`);
+  if (first.errorCode) parts.push(`error=${first.errorCode}`);
+  else if (first.exitCode !== null) parts.push(`exit=${first.exitCode}`);
+  if (first.toolName) parts.push(`tool=${first.toolName}`);
+  if (first.phase) parts.push(`phase=${first.phase}`);
+  if (first.summary) parts.push(`summary=${first.summary}`);
+  return parts.length > 0 ? parts.join(', ') : first.label;
+}
+
 /** Model/user draft boundary. Provenance is resolved against extracted events, never model assertions. */
 export function bindDrafts(
   input: unknown, experience: Experience, generation: GenerationAccounting, ports: Pick<ProposalPorts, 'digest'>,
@@ -60,14 +80,27 @@ export function bindDrafts(
 export function proposeDeterministically(experience: Experience, ports: Pick<ProposalPorts, 'digest'>): ProposalResult<readonly CandidateSpec[]> {
   const paired = experience.patterns.filter(p => p.successes.length > 0 && p.failures.length > 0).slice(0, experience.limits.maxCandidates);
   if (paired.length === 0) return storeFail('EFK_CAPABILITY_EVIDENCE_INSUFFICIENT', 'no scoped pattern has both success and an observed counterexample');
-  const drafts: CandidateDraft[] = paired.map(pattern => ({ patternId: pattern.patternId, category: 'experience',
-    hypothesis: { intervention: `Before reusing ${pattern.facet} experience, verify the current scoped evidence and recovery prerequisites.`,
-      expectedImprovement: 'Fewer failed or unconfirmed coding-agent attempts within the pinned project/host/model/task scope.',
-      measurement: 'Compare completion, retries and total resource usage on fresh tasks under matched budgets; benefit remains unproved.' },
-    conditions: ['Apply only in the exact source project, host, model and task scope.',
-      'A successful observation does not establish universal reliability or causal improvement.'],
-    support: [pattern.successes[0]], counterexamples: [{ event: pattern.failures[0],
-      limitation: `An observed ${pattern.facet} failure limits this hypothesis; validate current prerequisites before reuse.` }],
-    content: `Stage a ${pattern.facet} prerequisite check and compare its effect before qualifying this experience.` }));
+  const maxChars = experience.limits.maxTextChars;
+  const drafts: CandidateDraft[] = paired.map(pattern => {
+    const detail = describeFailure(pattern);
+    return {
+      patternId: pattern.patternId, category: 'experience',
+      hypothesis: {
+        intervention: clamp(`Before reusing ${pattern.facet} experience (${detail}), verify the current scoped prerequisites and failure recovery path.`, maxChars),
+        expectedImprovement: clamp('Fewer failed or unconfirmed coding-agent attempts within the matched project/host/model/task scope.', maxChars),
+        measurement: clamp('Compare completion, retries and total resource usage on fresh tasks under matched budgets; benefit remains unproved.', maxChars),
+      },
+      conditions: [
+        clamp('Apply only within compatible project, host, model and task scope.', maxChars),
+        clamp('A successful observation does not establish universal reliability or causal improvement.', maxChars),
+      ],
+      support: [pattern.successes[0]],
+      counterexamples: [{
+        event: pattern.failures[0],
+        limitation: clamp(`Observed ${pattern.facet} failure (${detail}) limits this hypothesis; validate prerequisites before reuse.`, maxChars),
+      }],
+      content: clamp(`Stage a ${pattern.facet} prerequisite check addressing (${detail}) and evaluate before promoting.`, maxChars),
+    };
+  });
   return bindDrafts(drafts, experience, { method: 'deterministic', requests: 0, estimatedUsdMicros: 0, usage: [] }, ports);
 }

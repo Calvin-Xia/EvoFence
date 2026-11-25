@@ -13,7 +13,6 @@ export function records(ports: RevocationPorts, journal: ExportedSession): Store
     if (event.type !== 'asset.transition' || event.payload.objectRef?.schema.name !== 'RevocationRecord') continue;
     const bytes = readArtifact(event.payload.objectRef as ArtifactRef, 'evaluator', ports.promotion.clock.now(), ports.promotion.registry.artifacts);
     if (!bytes.ok) return bytes;
-    // These private immutable objects are produced by save, not caller-supplied projections.
     const record = JSON.parse(bytes.value) as RevocationRecord;
     latest.set(record.requestId, record);
   }
@@ -27,17 +26,19 @@ export function save(ports: RevocationPorts, journal: ExportedSession, record: R
   const objects = [{ value: record, name: 'RevocationRecord', id: undefined as string | undefined },
     ...(state === null ? [] : [{ value: state, name: 'PromotionState', id: undefined }]),
     ...cancelled.map(receipt => ({ value: receipt, name: 'Receipt', id: receipt.receiptId }))];
+  const invalidatedIds = [...new Set((record.invalidatedSessions ?? []).map(s => s.hostSessionId))].sort();
   const events: EventDraft[] = [];
   for (const object of objects) {
     const prepared = prepareArtifact(p, object.value, object.name, actor, object.id);
     const ref: ArtifactRef = { ...prepared.ref, visibility: 'private' };
     const put = p.registry.artifacts.put(ref, prepared.bytes); if (!put.ok) return put;
     const receipt = object.name === 'Receipt' ? object.value as Receipt : null;
+    const changedIds = object.name === 'RevocationRecord' ? invalidatedIds : [];
     const event: EventDraft = { protocol: journal.protocol,
       eventId: `revocation:${journal.revision + 1}:${object.name}:${ref.digest.slice(7)}`, sessionId: p.sessionId,
       epoch: journal.epoch, causedBy: record.requestId, type: receipt === null ? 'asset.transition' : 'receipt.applied',
       payload: { binding: receipt === null ? null : receipt.binding, objectRef: ref, before: null, after: null,
-        effectId: receipt === null ? null : receipt.effectId, decisionId: null, changedIds: [], error: null }, visibility: 'private' };
+        effectId: receipt === null ? null : receipt.effectId, decisionId: null, changedIds, error: null }, visibility: 'private' };
     const checked = decode('Event', { ...event, revision: journal.revision + 1, sequence: journal.events.length });
     if (!checked.ok) return checked;
     events.push(event);

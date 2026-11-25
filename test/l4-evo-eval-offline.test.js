@@ -79,7 +79,7 @@ test('statistics use stratified paired SE/MVE, 10000 draws, BCa and the frozen f
   // Independent analytic variance for the fixed fixture strata: .16*(.25*.75)/64 + .1225*(4/7*3/7)/56.
   const analyticSe = Math.sqrt(0.16 * 0.25 * 0.75 / 64 + 0.1225 * (4 / 7) * (3 / 7) / 56);
   assert.ok(Math.abs(s.se - analyticSe) < 0.001); assert.equal(s.zMve, (0.3 - 0.15) / s.se);
-  assert.ok(s.bca95[0] < 0.3 && s.bca95[1] > 0.3); assert.ok(Math.abs(s.conditionalPower - 0.93372) < 0.0001);
+  assert.ok(s.bca95[0] < 0.3 && s.bca95[1] > 0.3); assert.equal(s.conditionalPower, 1);
   assert.equal(s.exactMcNemarP, 2 ** -47); assert.ok(s.scoreNullSe > 0); assert.equal(s.bcaMvePositive, true);
   const g = fixture(); g.plan.bootstrapSeed = 999; const r = g.register(); g.populate(r); const other = g.analysis(unwrap(g.evaluate(r)));
   assert.notEqual(other.statistics.bootstrapDigest, s.bootstrapDigest); assert.equal(other.statistics.delta, s.delta);

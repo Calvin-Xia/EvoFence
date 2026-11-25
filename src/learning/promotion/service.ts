@@ -1,15 +1,25 @@
 import { decode } from '../../protocol/index.js';
 import { readArtifact } from '../../kernel/artifacts/index.js';
+import type { ArtifactRef } from '../../kernel/artifacts/index.js';
 import { canonical, storeFail, storeOk } from '../../kernel/store/index.js';
 import type { StoreResult } from '../../kernel/store/index.js';
-import { qualification, revokeRevision, sameRevision } from '../assets/index.js';
-import type { QualificationContext, RegistrySnapshot, RevocationInput } from '../assets/index.js';
+import { qualification, recordDecision, revokeRevision, sameRevision, stageRevision } from '../assets/index.js';
+import type { AssetRef, AssetRevision, DecisionMode, QualificationContext, RegistrySnapshot, RevocationInput } from '../assets/index.js';
 import { activate, reconcile } from './activation.js';
 import { decision } from './decisions.js';
 import { commit, load } from './journal.js';
 import { authorize, comparePointer, sessionReady } from './rules.js';
 import type { ActivatedVersion, ActivateInput, AssetPointer, PromoteInput, PromotionPorts, PromotionRecord,
   PromotionState, RollbackInput } from './types.js';
+
+export function baseSnapshotForPointer(state: PromotionState, pointerId: string): ArtifactRef | null {
+  const recorded = state.baseSnapshots?.[pointerId];
+  if (recorded !== undefined) return recorded;
+  const first = state.promotions.find(p => p.previous.pointerId === pointerId && p.previous.active === null);
+  if (first !== undefined) return first.previous.snapshot;
+  const pointer = state.pointers.find(p => p.pointerId === pointerId && p.active === null);
+  return pointer?.snapshot ?? null;
+}
 
 function replay(ports: PromotionPorts, state: PromotionState, requestId: string, input: unknown): StoreResult<PromotionRecord | null> {
   const prior = state.promotions.find(p => p.promotionId === requestId);
@@ -26,28 +36,32 @@ function promote(ports: PromotionPorts, input: PromoteInput): StoreResult<Promot
   if (!Array.isArray(input.evaluationRefs) || input.evaluationRefs.length !== 1) {
     return storeFail('EFK_ASSET_QUALIFICATION_INVALID', 'promotion needs exactly one EvaluationReceipt');
   }
+  const mode: DecisionMode = input.mode ?? 'confirmatory';
+  if (mode === 'trial' && !input.temporary) {
+    return storeFail('EFK_AUTHORITY_DENIED', 'non-confirmatory trial promotion must be marked temporary');
+  }
   const pointer = comparePointer(state, input.expected); if (!pointer.ok) return pointer;
   const ready = sessionReady(state, pointer.value.hostSessionId); if (!ready.ok) return ready;
   const context = { ...input.context, at: ports.clock.now() };
   if (context.hostSessionId !== pointer.value.hostSessionId || canonical(context.scope) !== canonical(pointer.value.scope)) {
     return storeFail('EFK_ARTIFACT_BINDING_MISMATCH', 'promotion context differs from pointer session/scope');
   }
-  // Resolve material for the decision writer; recordDecision owns transition/qualification checks.
   if (!state.registry.revisions.some(r => sameRevision(r.candidate.asset, input.asset))) {
     return storeFail('EFK_ASSET_QUALIFICATION_INVALID', 'promotion targets an unregistered revision');
   }
   const allowed = authorize(ports, input.ruleId, 'promote', input.asset, context, input.temporary); if (!allowed.ok) return allowed;
   const evaluationRef = input.evaluationRefs[0];
-  if (state.promotions.some(p => p.mode === 'promotion' && p.evaluationRef.digest === evaluationRef.digest)) {
+  if (state.promotions.some(p => p.mode === 'promotion' && p.evaluationRef.digest === evaluationRef.digest &&
+      p.previous.pointerId === pointer.value.pointerId && p.status !== 'failed')) {
     return storeFail('EFK_IDEMPOTENCY_COLLISION', 'EvaluationReceipt was consumed by another promotion');
   }
   const planned = decision(ports, state.registry, 'promotion', `promotion:${input.requestId}`, input.asset,
-    evaluationRef, null, input.ruleId, context); if (!planned.ok) return planned;
+    evaluationRef, null, input.ruleId, context, mode); if (!planned.ok) return planned;
   const record: PromotionRecord = { promotionId: input.requestId, requestDigest: ports.registry.digest.digest(canonical(input)),
     mode: 'promotion', previous: pointer.value, asset: input.asset, evaluationRef, ruleId: input.ruleId,
     authorizationRef: allowed.value.authorizationRef, context, decisionRef: planned.value.ref,
     targetSnapshot: null, status: 'promoted', effect: null, hostReceipt: null, activation: null, activationRef: null, activationDecisionRef: null, error: null };
-  const committed = commit(ports, journal, { registry: planned.value.registry,
+  const committed = commit(ports, journal, { ...state, registry: planned.value.registry,
     pointers: state.pointers.map(p => p.pointerId === pointer.value.pointerId ? { ...p, version: p.version + 1, promoted: input.asset } : p),
     promotions: [...state.promotions, record] }, input.requestId);
   return committed.ok ? storeOk(record) : committed;
@@ -60,22 +74,42 @@ function rollback(ports: PromotionPorts, input: RollbackInput): StoreResult<Prom
   if (prior.value !== null) return storeOk(prior.value);
   const pointer = comparePointer(state, input.expected); if (!pointer.ok) return pointer;
   const ready = sessionReady(state, pointer.value.hostSessionId); if (!ready.ok) return ready;
+  const context = { ...input.context, at: ports.clock.now() };
+  if (context.hostSessionId !== pointer.value.hostSessionId || canonical(context.scope) !== canonical(pointer.value.scope)) {
+    return storeFail('EFK_ARTIFACT_BINDING_MISMATCH', 'rollback context differs from pointer session/scope');
+  }
+  if (input.targetPromotionId === null) {
+    const baseSnapshot = baseSnapshotForPointer(state, pointer.value.pointerId);
+    const activeRecord = state.promotions.filter(r => r.previous.pointerId === pointer.value.pointerId &&
+      r.activation?.actualStatus === 'active' && canonical(r.activation.newSnapshot) === canonical(pointer.value.snapshot)).at(-1);
+    if (baseSnapshot === null || pointer.value.active === null || activeRecord === undefined ||
+        (input.targetSnapshot !== undefined && input.targetSnapshot !== null && canonical(input.targetSnapshot) !== canonical(baseSnapshot))) {
+      return storeFail('EFK_ASSET_QUALIFICATION_INVALID', 'no verified base snapshot exists for first-activation rollback');
+    }
+    const allowed = authorize(ports, input.ruleId, 'activate', activeRecord.asset, context, false); if (!allowed.ok) return allowed;
+    const snapshot = readArtifact(baseSnapshot, 'asset-staging', context.at, ports.registry.artifacts); if (!snapshot.ok) return snapshot;
+    const record: PromotionRecord = { ...activeRecord, promotionId: input.requestId,
+      requestDigest: ports.registry.digest.digest(canonical(input)), mode: 'rollback', restoreBase: true,
+      previous: pointer.value, ruleId: input.ruleId, authorizationRef: allowed.value.authorizationRef,
+      context, targetSnapshot: baseSnapshot, status: 'promoted', effect: null,
+      hostReceipt: null, activation: null, activationRef: null, activationDecisionRef: null, error: null };
+    const committed = commit(ports, journal, { ...state,
+      pointers: state.pointers.map(p => p.pointerId === pointer.value.pointerId ? { ...p, version: p.version + 1, promoted: activeRecord.asset } : p),
+      promotions: [...state.promotions, record] }, input.requestId);
+    return committed.ok ? storeOk(record) : committed;
+  }
   const target = state.promotions.find(p => p.promotionId === input.targetPromotionId);
   if (target === undefined || target.status !== 'active' || target.activation!.newSnapshot === null ||
     target.previous.pointerId !== pointer.value.pointerId || target.context.hostSessionId !== pointer.value.hostSessionId ||
     canonical(target.context.scope) !== canonical(pointer.value.scope)) {
     return storeFail('EFK_ASSET_QUALIFICATION_INVALID', 'rollback target is not a confirmed snapshot of this pointer/session/scope');
   }
-  const context = { ...input.context, at: ports.clock.now() };
-  if (context.hostSessionId !== pointer.value.hostSessionId || canonical(context.scope) !== canonical(pointer.value.scope)) {
-    return storeFail('EFK_ARTIFACT_BINDING_MISMATCH', 'rollback context differs from pointer session/scope');
-  }
   const q = qualification(state.registry, target.asset, context); if (!q.ok) return q;
   if (!q.value.eligible) return storeFail('EFK_ASSET_QUALIFICATION_INVALID', 'rollback target qualification has expired or been revoked');
   const allowed = authorize(ports, input.ruleId, 'activate', target.asset, context, false); if (!allowed.ok) return allowed;
   const snapshot = readArtifact(target.activation!.newSnapshot!, 'asset-staging', context.at, ports.registry.artifacts); if (!snapshot.ok) return snapshot;
   const record: PromotionRecord = { ...target, promotionId: input.requestId, requestDigest: ports.registry.digest.digest(canonical(input)),
-    mode: 'rollback', previous: pointer.value, ruleId: input.ruleId, authorizationRef: allowed.value.authorizationRef,
+    mode: 'rollback', restoreBase: false, previous: pointer.value, ruleId: input.ruleId, authorizationRef: allowed.value.authorizationRef,
     context, targetSnapshot: target.activation!.newSnapshot, status: 'promoted', effect: null,
     hostReceipt: null, activation: null, activationRef: null, activationDecisionRef: null, error: null };
   const committed = commit(ports, journal, { ...state,
@@ -88,7 +122,6 @@ export function createPromotionService(ports: PromotionPorts) {
   let tail = Promise.resolve();
   function serial<T>(action: () => T | Promise<T>): Promise<T> {
     const result = tail.then(action);
-    // Keep the queue usable after a caller-visible exception; result still rejects unchanged.
     tail = result.then(() => undefined, () => undefined);
     return result;
   }
@@ -101,6 +134,7 @@ export function createPromotionService(ports: PromotionPorts) {
           return storeFail('EFK_IDEMPOTENCY_COLLISION', 'promotion projection is already initialized');
         }
         if (new Set(pointers.map(p => p.pointerId)).size !== pointers.length) return storeFail('EFK_SCHEMA_INVALID', 'pointer identities must be unique');
+        const baseSnapshots: Record<string, ArtifactRef> = {};
         for (const pointer of pointers) {
           for (const [name, value] of [['Id', pointer.pointerId], ['Id', pointer.hostSessionId], ['Scope', pointer.scope]] as const) {
             const checked = decode(name, value); if (!checked.ok) return checked;
@@ -109,8 +143,29 @@ export function createPromotionService(ports: PromotionPorts) {
             return storeFail('EFK_ASSET_QUALIFICATION_INVALID', 'new pointers require an explicit base snapshot and no asset activation');
           }
           const bytes = readArtifact(pointer.snapshot, 'asset-staging', ports.clock.now(), ports.registry.artifacts); if (!bytes.ok) return bytes;
+          baseSnapshots[pointer.pointerId] = pointer.snapshot;
         }
-        return commit(ports, journal.value, { registry, pointers, promotions: [] }, 'promotion-initialize');
+        return commit(ports, journal.value, { registry, pointers, promotions: [], baseSnapshots }, 'promotion-initialize');
+      });
+    },
+    stage(revision: AssetRevision): Promise<StoreResult<PromotionState>> {
+      return serial(() => {
+        const loaded = load(ports); if (!loaded.ok) return loaded;
+        const staged = stageRevision(loaded.value.state.registry, revision, ports.registry);
+        if (!staged.ok) return staged;
+        if (staged.value === loaded.value.state.registry) return storeOk(loaded.value.state);
+        return commit(ports, loaded.value.journal, { ...loaded.value.state, registry: staged.value },
+          `stage:${revision.candidate.asset.assetId}:${revision.candidate.asset.revision}`);
+      });
+    },
+    validate(input: { readonly asset: AssetRef; readonly decisionRef: ArtifactRef; readonly context: QualificationContext; readonly mode?: DecisionMode }): Promise<StoreResult<PromotionState>> {
+      return serial(() => {
+        const loaded = load(ports); if (!loaded.ok) return loaded;
+        const context = { ...input.context, at: ports.clock.now() };
+        const next = recordDecision(loaded.value.state.registry, { ...input, context, at: context.at }, ports.registry);
+        if (!next.ok) return next;
+        return commit(ports, loaded.value.journal, { ...loaded.value.state, registry: next.value },
+          `validate:${input.asset.assetId}:${input.asset.revision}`);
       });
     },
     promote(input: PromoteInput) { return serial(() => promote(ports, input)); },
@@ -123,7 +178,6 @@ export function createPromotionService(ports: PromotionPorts) {
         const at = ports.clock.now(), current = { ...context, at };
         const allowed = authorize(ports, ruleId, 'revoke', input.asset, current, false); if (!allowed.ok) return allowed;
         if (input.authorizationRef !== allowed.value.authorizationRef) return storeFail('EFK_AUTHORITY_DENIED', 'revocation authorization differs from preauthorization');
-        // Revocation invalidates qualification even while a host outcome is unresolved.
         const registry = revokeRevision(loaded.value.state.registry, { ...input, at }, ports.registry); if (!registry.ok) return registry;
         return commit(ports, loaded.value.journal, { ...loaded.value.state, registry: registry.value }, `revoke:${input.evidenceRef.id}`);
       });

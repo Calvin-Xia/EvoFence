@@ -77,9 +77,11 @@ export function settle(ports: PromotionPorts, promotionId: string, receipt: Rece
       if (planned.ok) { registry = planned.value.registry; activationDecisionRef = planned.value.ref; }
       else qualificationError = planned.error;
     } else {
-      // Restore an already qualified snapshot, without granting a new registry qualification.
-      const q = qualification(registry, record.asset, { ...record.context, at }); if (!q.ok) return q;
-      if (!q.value.eligible) qualificationError = storeFail('EFK_ASSET_QUALIFICATION_INVALID', 'restored snapshot is no longer qualified').error;
+      // Restore an already qualified snapshot or verified base snapshot without granting new qualification.
+      if (!record.restoreBase) {
+        const q = qualification(registry, record.asset, { ...record.context, at }); if (!q.ok) return q;
+        if (!q.value.eligible) qualificationError = storeFail('EFK_ASSET_QUALIFICATION_INVALID', 'restored snapshot is no longer qualified').error;
+      }
       const allowed = authorize(ports, record.ruleId, 'activate', record.asset, { ...record.context, at }, false);
       if (!allowed.ok) qualificationError = allowed.error;
       else if (allowed.value.authorizationRef !== a.authorizationRef) qualificationError = storeFail('EFK_AUTHORITY_DENIED', 'rollback authority changed').error;
@@ -92,16 +94,20 @@ export function settle(ports: PromotionPorts, promotionId: string, receipt: Rece
         activationDecisionRef = decided.value;
       }
     }
-    pointers = pointers.map(p => p.pointerId === record.previous.pointerId ? { ...p, active: record.asset, snapshot: a.newSnapshot! } : p);
+    pointers = pointers.map(p => p.pointerId === record.previous.pointerId ? {
+      ...p,
+      active: record.restoreBase ? null : record.asset,
+      promoted: record.restoreBase && p.promoted !== null && sameRevision(p.promoted, record.asset) ? null : p.promoted,
+      snapshot: a.newSnapshot!,
+    } : p);
   } else {
     const retained = readArtifact(record.previous.snapshot, 'asset-staging', at, ports.registry.artifacts); if (!retained.ok) return retained;
   }
-  // A revoked/expired grant or qualification cannot undo an already observed external mutation.
-  // Retain its actual snapshot, refuse task use, and allow an authorized compensating rollback.
+  // Retain actual snapshot on applied-unqualified; allow authorized compensating rollback.
   const next: PromotionRecord = { ...record, status: qualificationError === null ? a.actualStatus : 'applied-unqualified',
     hostReceipt: receipt, activation: a, activationRef: ref, activationDecisionRef,
     error: qualificationError === null ? receipt.error : qualificationError };
-  const committed = commit(ports, journal, { registry, pointers,
+  const committed = commit(ports, journal, { ...state, registry, pointers,
     promotions: state.promotions.map(p => p.promotionId === promotionId ? next : p) }, `settle:${promotionId}:${receipt.receiptId}`);
   return !committed.ok ? committed : qualificationError === null ? storeOk(next) : { ok: false, error: qualificationError };
 }
@@ -126,8 +132,14 @@ export async function activate(ports: PromotionPorts, promotionId: string, effec
   }
   const observed = await ports.host.observe(record.context.hostSessionId); if (!observed.ok) return observed;
   if (!observed.value.idle) return storeFail('EFK_ACTIVATION_NOT_SETTLED', 'activation needs a host safe point');
-  const q = qualification(state.registry, record.asset, { ...record.context, at: ports.clock.now() }); if (!q.ok) return q;
-  if (!q.value.eligible) return storeFail(q.value.reasons[0], 'activation qualification is no longer eligible');
+  const at = ports.clock.now();
+  if (!record.restoreBase) {
+    const q = qualification(state.registry, record.asset, { ...record.context, at }); if (!q.ok) return q;
+    if (!q.value.eligible) return storeFail(q.value.reasons[0], 'activation qualification is no longer eligible');
+  } else {
+    const baseBytes = readArtifact(record.targetSnapshot!, 'asset-staging', at, ports.registry.artifacts);
+    if (!baseBytes.ok) return baseBytes;
+  }
   const authorized = effectFor(ports, record, effect); if (!authorized.ok) return authorized;
   if (effect.binding.epoch !== journal.epoch) return storeFail('EFK_LEASE_STALE', 'activation effect belongs to a stale session epoch');
   const capabilities = judgeRequirements(observed.value.capabilities, requiredCapabilities(effect));

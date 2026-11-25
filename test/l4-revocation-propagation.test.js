@@ -95,12 +95,31 @@ test('cp2 failed rollback retains actual current snapshot and revocation evidenc
 });
 
 test('cp2 no verified eligible snapshot stays pending without fabricating a fallback', async () => {
-  const f = await revocationFixture(); const current = await f.activate(await f.promote(2));
+  const f = await revocationFixture({ baseExpiry: 25 });
+  const current = await f.activate(await f.promote(2));
+  f.setNow(25);
   const record = unwrap(await f.revocation.monitor(f.request()));
   assert.equal(record.restores[0].targetPromotionId, null);
+  assert.equal(record.restores[0].targetSnapshot, null);
   const pending = unwrap(await f.revocation.recover(record.requestId));
   assert.equal(pending.status, 'pending'); assert.equal(pending.error.code, 'EFK_ASSET_QUALIFICATION_INVALID');
   assert.deepEqual(f.pointer().snapshot, current.activation.newSnapshot); assert.equal(f.calls.execute, 1);
+});
+
+test('cp2 revoking first active asset restores baseSnapshot cleanly without deadlock', async () => {
+  const f = await revocationFixture();
+  const baseSnapshot = f.pointer().snapshot;
+  const current = await f.activate(await f.promote(2));
+  const record = unwrap(await f.revocation.monitor(f.request()));
+  assert.equal(record.restores[0].targetPromotionId, null);
+  assert.deepEqual(record.restores[0].targetSnapshot, baseSnapshot);
+  const recovered = unwrap(await f.revocation.recover(record.requestId));
+  assert.equal(recovered.status, 'complete');
+  assert.equal(f.pointer().active, null);
+  assert.deepEqual(f.pointer().snapshot, baseSnapshot);
+  assert.notDeepEqual(f.pointer().snapshot, current.activation.newSnapshot);
+  assert.deepEqual(f.revocation.ordinaryView(f.context).versions, []);
+  assert.equal(f.calls.execute, 2);
 });
 
 test('cp2 rollback revalidates the recorded target after a subsequent revocation', async () => {

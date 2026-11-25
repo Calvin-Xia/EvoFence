@@ -24,12 +24,35 @@ export interface EventLink {
   readonly traceId: string; readonly traceDigest: string; readonly line: number; readonly eventDigest: string;
   readonly type: string; readonly outcome: 'success' | 'failure';
 }
-export type PatternFacet = 'visible-check' | 'session-recovery' | 'usage-completeness' | 'cancel-confirmation';
-export interface TraceEvent { readonly link: EventLink; readonly facet: PatternFacet; readonly label: string }
+export type PatternFacet =
+  | 'visible-check'
+  | 'session-recovery'
+  | 'usage-completeness'
+  | 'cancel-confirmation'
+  | 'tool-execution'
+  | 'phase-execution';
+export interface ObservationContext {
+  readonly errorCode: string | null;
+  readonly exitCode: number | null;
+  readonly checkName: string | null;
+  readonly toolName: string | null;
+  readonly phase: string | null;
+  readonly summary: string | null;
+}
+export interface FailureSummary extends ObservationContext {
+  readonly line: number;
+  readonly eventDigest: string;
+  readonly label: string;
+}
+export interface TraceEvent {
+  readonly link: EventLink; readonly facet: PatternFacet; readonly label: string;
+  readonly context?: ObservationContext | null;
+}
 export interface VisibleTrace extends TraceSelection { readonly events: readonly TraceEvent[]; readonly totalLines: number }
 export interface ExperiencePattern {
   readonly patternId: string; readonly scope: ProposalScope; readonly facet: PatternFacet;
   readonly successes: readonly EventLink[]; readonly failures: readonly EventLink[];
+  readonly failureContexts?: readonly FailureSummary[];
 }
 export interface Experience {
   readonly traces: readonly VisibleTrace[]; readonly patterns: readonly ExperiencePattern[];
@@ -46,6 +69,7 @@ export interface CandidateDraft {
 export type GenerationAccounting =
   | { readonly method: 'deterministic'; readonly requests: 0; readonly estimatedUsdMicros: 0; readonly usage: readonly [] }
   | { readonly method: 'host-effect'; readonly poolId: string; readonly effectId: string; readonly receiptId: string;
+      readonly effectIds?: readonly string[]; readonly receiptIds?: readonly string[];
       readonly requests: number; readonly reservedMicros: number; readonly estimatedUsdMicros: number;
       readonly usage: readonly Usage[]; readonly grade: EvidenceGrade; readonly outputRef: ArtifactRef };
 export interface CandidateSpec extends CandidateDraft {

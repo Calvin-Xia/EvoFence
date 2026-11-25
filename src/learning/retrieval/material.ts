@@ -13,21 +13,31 @@ export function admitMaterial(
   const material = verifyForConsumer({ role: 'asset', contentRefs: c.contentRefs,
     sourceTraces: c.sourceTraces, revokedDependencies: [], at: input.context.at }, ports.artifacts);
   if (!material.ok) return storeFail(material.error.code, 'retrieval material rejected');
+  const autoHydrate = input.autoHydrate === true || input.materials === undefined;
   const items: ContextArtifact[] = [];
   for (const ref of c.contentRefs) {
-    const item = input.materials.find(item => item.ref.id === ref.id);
-    if (item === undefined) return storeFail('EFK_ARTIFACT_UNAVAILABLE', 'retrieval content has no explicit hydration');
-    if (canonical(item.ref) !== canonical(ref) || !input.baseInputs.nodeInputRefs.some(r => canonical(r) === canonical(ref))) {
+    const admitted = material.value.evidence.find(e => e.ref.id === ref.id)!;
+    const supplied = input.materials?.find(item => item.ref.id === ref.id);
+    if (supplied === undefined) {
+      if (!autoHydrate) return storeFail('EFK_ARTIFACT_UNAVAILABLE', 'retrieval content has no explicit hydration');
+      items.push({
+        ref, bytes: admitted.bytes, purpose: 'evidence',
+        expectation: { productKind: 'pre-source', schema: ref.schema, binding: null },
+      });
+      continue;
+    }
+    if (canonical(supplied.ref) !== canonical(ref) ||
+        (!autoHydrate && !input.baseInputs.nodeInputRefs.some(r => canonical(r) === canonical(ref)))) {
       return storeFail('EFK_GRAPH_INPUT_STALE', 'retrieval content differs from the registered or declared input');
     }
     // Experiences are evidence, never elevated human/host instructions or private candidate feedback.
-    if (item.purpose !== 'evidence' && item.purpose !== 'handoff') {
+    if (supplied.purpose !== 'evidence' && supplied.purpose !== 'handoff') {
       return storeFail('EFK_AUTHORITY_DENIED', 'asset content must be evidence or handoff');
     }
-    if (item.bytes !== material.value.evidence.find(e => e.ref.id === ref.id)!.bytes) {
+    if (supplied.bytes !== admitted.bytes) {
       return storeFail('EFK_ARTIFACT_DIGEST_MISMATCH', 'retrieval hydration differs from admitted immutable bytes');
     }
-    items.push(item);
+    items.push(supplied);
   }
   return storeOk(items);
 }

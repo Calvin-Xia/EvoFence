@@ -1,19 +1,26 @@
-import { canonical, storeFail } from '../../kernel/store/index.js';
+import { canonical, storeFail, storeOk } from '../../kernel/store/index.js';
 import type { StoreResult } from '../../kernel/store/index.js';
 import { createPromotionService } from '../../learning/promotion/index.js';
 import type { QualificationContext } from '../../learning/assets/index.js';
 import { records } from './journal.js';
 import { begin } from './plan.js';
 import { recover } from './recovery.js';
-import type { MonitorInput, OrdinaryTaskView, RevocationPorts } from './types.js';
+import type { MonitorInput, OrdinaryTaskView, RevocationPorts, RevocationRecord, SessionInvalidationEvent } from './types.js';
 
 /** No constructor I/O. The promotion session is the sole durable truth; no timer or default host. */
 export function createRevocationService(ports: RevocationPorts) {
   let tail = Promise.resolve();
+  const listeners = new Set<(event: SessionInvalidationEvent) => void | Promise<void>>();
   function serial<T>(action: () => T | Promise<T>): Promise<T> {
     const result = tail.then(action);
     tail = result.then(() => undefined, () => undefined);
     return result;
+  }
+  async function emitInvalidations(record: RevocationRecord): Promise<void> {
+    for (const event of record.invalidatedSessions ?? []) {
+      if (ports.onSessionInvalidated) await ports.onSessionInvalidated(event);
+      for (const listener of listeners) await listener(event);
+    }
   }
   const promotion = createPromotionService(ports.promotion);
   function ordinaryView(context: QualificationContext): OrdinaryTaskView {
@@ -24,12 +31,37 @@ export function createRevocationService(ports: RevocationPorts) {
   return {
     monitor(input: MonitorInput) {
       const copy = JSON.parse(canonical(input)) as MonitorInput;
-      return serial(() => begin(ports, copy));
+      return serial(async () => {
+        const journal = ports.promotion.journal.exportSession(ports.promotion.sessionId);
+        const alreadyExists = journal.ok
+          ? (records(ports, journal.value) as StoreResult<readonly RevocationRecord[]>)
+          : null;
+        const hadPrior = alreadyExists?.ok === true && alreadyExists.value.some(r => r.requestId === copy.requestId);
+        const result = begin(ports, copy);
+        if (result.ok && result.value !== null && !hadPrior) {
+          await emitInvalidations(result.value);
+        }
+        return result;
+      });
     },
     recover(requestId: string) { return serial(() => recover(ports, requestId)); },
     inspect() {
       const journal = ports.promotion.journal.exportSession(ports.promotion.sessionId);
       return journal.ok ? records(ports, journal.value) : journal;
+    },
+    invalidations(requestId?: string): StoreResult<readonly SessionInvalidationEvent[]> {
+      const journal = ports.promotion.journal.exportSession(ports.promotion.sessionId);
+      if (!journal.ok) return journal;
+      const loaded = records(ports, journal.value);
+      if (!loaded.ok) return loaded;
+      const filtered = requestId === undefined
+        ? loaded.value
+        : loaded.value.filter(r => r.requestId === requestId);
+      return storeOk(filtered.flatMap(r => r.invalidatedSessions ?? []));
+    },
+    onSessionInvalidated(listener: (event: SessionInvalidationEvent) => void | Promise<void>): () => void {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
     },
     ordinaryView,
     /** The owning runtime executes the already-authorized ordinary task, outside the learning queue. */

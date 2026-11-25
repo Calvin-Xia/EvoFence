@@ -3,7 +3,7 @@ import type { ActorRef, ArtifactRef } from '../../kernel/artifacts/index.js';
 import type { AuthorityRequest } from '../../kernel/policy/index.js';
 import type { EventStore, StoreResult } from '../../kernel/store/index.js';
 import type { Clock, DelegationGrant, Effect, HostPort, Receipt } from '../../runtime/host-port/index.js';
-import type { ActivationReceipt, AssetRef, QualificationContext, RegistryPorts, RegistrySnapshot, Scope } from '../assets/index.js';
+import type { ActivationReceipt, AssetRef, DecisionMode, QualificationContext, RegistryPorts, RegistrySnapshot, Scope } from '../assets/index.js';
 
 /** Local journal projection; none of these types extend a frozen wire schema. */
 export interface AssetPointer {
@@ -19,6 +19,7 @@ export interface PromotionRule {
   readonly ruleId: string;
   readonly authorizationRef: string;
   readonly hostSessionId: string;
+  readonly hostSessionIds?: readonly string[];
   readonly assets: readonly AssetRef[];
   readonly allowTemporary: boolean;
   readonly authority: Omit<AuthorityRequest, 'now'>;
@@ -36,6 +37,7 @@ export interface PromoteInput {
   readonly evaluationRefs: readonly ArtifactRef[];
   readonly ruleId: string;
   readonly temporary: boolean;
+  readonly mode?: DecisionMode;
   readonly context: QualificationContext;
 }
 export interface ActivateInput {
@@ -45,7 +47,8 @@ export interface ActivateInput {
 export interface RollbackInput {
   readonly requestId: string;
   readonly expected: AssetPointer;
-  readonly targetPromotionId: string;
+  readonly targetPromotionId: string | null;
+  readonly targetSnapshot?: ArtifactRef | null;
   readonly ruleId: string;
   readonly context: QualificationContext;
 }
@@ -53,6 +56,7 @@ export interface PromotionRecord {
   readonly promotionId: string;
   readonly requestDigest: string;
   readonly mode: 'promotion' | 'rollback';
+  readonly restoreBase?: boolean;
   readonly previous: AssetPointer;
   readonly asset: AssetRef;
   readonly evaluationRef: ArtifactRef;
@@ -73,6 +77,7 @@ export interface PromotionState {
   readonly registry: RegistrySnapshot;
   readonly pointers: readonly AssetPointer[];
   readonly promotions: readonly PromotionRecord[];
+  readonly baseSnapshots?: Readonly<Record<string, ArtifactRef>>;
 }
 export interface PromotionPorts {
   readonly sessionId: string;

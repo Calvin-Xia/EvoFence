@@ -4,9 +4,25 @@ import { deriveAuthority } from '../../kernel/policy/index.js';
 import { sameRevision } from '../../learning/assets/index.js';
 import { createPromotionService } from '../../learning/promotion/index.js';
 import { load, prepareArtifact } from '../../learning/promotion/journal.js';
+import { ruleAllowsSession } from '../../learning/promotion/rules.js';
 import { findRecord, updateRecord as update } from './journal.js';
 import { settleCancellation } from './cancellation.js';
 import type { RevocationPorts, RevocationRecord } from './types.js';
+
+function selectRuleId(
+  p: RevocationPorts['promotion'], record: RevocationRecord, hostSessionId: string,
+  explicitRuleId: string | undefined, fallbackRuleId?: string,
+): string {
+  const candidates = [explicitRuleId, record.sessionRuleIds?.[hostSessionId], record.ruleId, fallbackRuleId]
+    .filter((id): id is string => typeof id === 'string');
+  for (const id of candidates) {
+    const loaded = p.policy.rule(id);
+    if (loaded.ok && loaded.value !== null && loaded.value.ruleId === id && ruleAllowsSession(loaded.value, hostSessionId)) {
+      return id;
+    }
+  }
+  return explicitRuleId ?? record.sessionRuleIds?.[hostSessionId] ?? record.ruleId;
+}
 
 /** Dispatch ambiguity is reconciled, never retried. Each cancellation intention precedes host I/O. */
 export async function recover(ports: RevocationPorts, requestId: string): Promise<StoreResult<RevocationRecord>> {
@@ -20,8 +36,9 @@ export async function recover(ports: RevocationPorts, requestId: string): Promis
     if (cancellation.status === 'needed') {
       const state = load(p); if (!state.ok) return state;
       const target = state.value.state.promotions.find(r => r.promotionId === cancellation.promotionId)!;
-      const rule = p.policy.rule(record.ruleId); if (!rule.ok) return rule;
-      if (rule.value === null || rule.value.ruleId !== record.ruleId || rule.value.hostSessionId !== target.context.hostSessionId ||
+      const ruleId = selectRuleId(p, record, target.context.hostSessionId, cancellation.ruleId, target.ruleId);
+      const rule = p.policy.rule(ruleId); if (!rule.ok) return rule;
+      if (rule.value === null || rule.value.ruleId !== ruleId || !ruleAllowsSession(rule.value, target.context.hostSessionId) ||
         !rule.value.assets.some(a => sameRevision(a, target.asset))) {
         return fail(storeFail('EFK_AUTHORITY_DENIED', 'cancel rule does not bind the derived asset and host session').error);
       }
@@ -42,7 +59,6 @@ export async function recover(ports: RevocationPorts, requestId: string): Promis
         { ...c, status: 'observed', outcomeRef: ref } : c) };
       const observed = update(ports, record, observedRecord); if (!observed.ok) return observed;
       record = observedRecord;
-      // A cancel ack cannot establish whether activation had already mutated the host.
     }
     const currentCancellation = record.cancellations.find(c => c.promotionId === cancellation.promotionId)!;
     const settled = await settleCancellation(ports, record, currentCancellation); if (!settled.ok) return settled;
@@ -50,17 +66,27 @@ export async function recover(ports: RevocationPorts, requestId: string): Promis
     if (record.cancellations.find(c => c.promotionId === cancellation.promotionId)!.status !== 'settled') return settled;
   }
   for (const restore of record.restores) {
-    if (restore.targetPromotionId === null) return fail(storeFail('EFK_ASSET_QUALIFICATION_INVALID', 'no still-qualified verified snapshot for rollback').error);
+    if (restore.targetSnapshot === null) return fail(storeFail('EFK_ASSET_QUALIFICATION_INVALID', 'no still-qualified verified snapshot for rollback').error);
     const loaded = load(p); if (!loaded.ok) return loaded;
     const pointer = loaded.value.state.pointers.find(x => x.pointerId === restore.pointerId)!;
-    const verifiedTarget = loaded.value.state.promotions.find(r => r.promotionId === restore.targetPromotionId)!;
-    const versions = service.activatedVersions({ ...record.context, hostSessionId: pointer.hostSessionId, scope: pointer.scope });
-    if (versions.ok && versions.value.some(v => v.pointerId === pointer.pointerId && sameRevision(v.asset, verifiedTarget.asset) &&
-      canonical(v.snapshot) === canonical(restore.targetSnapshot))) continue;
+    if (restore.targetPromotionId === null) {
+      if (pointer.active === null && canonical(pointer.snapshot) === canonical(restore.targetSnapshot)) continue;
+    } else {
+      const verifiedTarget = loaded.value.state.promotions.find(r => r.promotionId === restore.targetPromotionId)!;
+      const versions = service.activatedVersions({ ...record.context, hostSessionId: pointer.hostSessionId, scope: pointer.scope });
+      if (versions.ok && versions.value.some(v => v.pointerId === pointer.pointerId && sameRevision(v.asset, verifiedTarget.asset) &&
+        canonical(v.snapshot) === canonical(restore.targetSnapshot))) continue;
+    }
+    const activeForPointer = loaded.value.state.promotions.filter(r => r.previous.pointerId === pointer.pointerId &&
+      r.activation?.actualStatus === 'active').at(-1);
+    const fallbackRule = restore.targetPromotionId === null
+      ? activeForPointer?.ruleId
+      : loaded.value.state.promotions.find(r => r.promotionId === restore.targetPromotionId)?.ruleId;
+    const restoreRuleId = selectRuleId(p, record, pointer.hostSessionId, restore.ruleId, fallbackRule);
     let rollback = loaded.value.state.promotions.find(r => r.promotionId === restore.rollbackId);
     if (rollback === undefined) {
       const planned = await service.rollback({ requestId: restore.rollbackId, expected: pointer,
-        targetPromotionId: restore.targetPromotionId, ruleId: record.ruleId,
+        targetPromotionId: restore.targetPromotionId, targetSnapshot: restore.targetSnapshot, ruleId: restoreRuleId,
         context: { ...record.context, hostSessionId: pointer.hostSessionId, scope: pointer.scope } });
       if (!planned.ok) return fail(planned.error);
       rollback = planned.value;

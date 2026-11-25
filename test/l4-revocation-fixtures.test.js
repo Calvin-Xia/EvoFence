@@ -13,7 +13,7 @@ const actor = (actorId, kind = 'kernel') => ({ actorId, kind, identityRef: null 
 const unwrap = result => { assert.equal(result.ok, true, JSON.stringify(result)); return result.value; };
 const denied = (result, code) => { assert.equal(result.ok, false, JSON.stringify(result)); assert.equal(result.error.code, code); };
 
-export async function fixture({ count = 2, pointers = 1, evaluationExpiry = null, dependencies = {}, staged = [], candidateExpiry = null } = {}) {
+export async function fixture({ count = 2, pointers = 1, evaluationExpiry = null, dependencies = {}, staged = [], candidateExpiry = null, baseExpiry = null } = {}) {
   let ordinal = 0, now = 20;
   const digest = { digest: hash }, artifacts = createMemoryArtifactStore({ digest });
   const journal = createMemoryEventStore({ digest });
@@ -117,7 +117,7 @@ export async function fixture({ count = 2, pointers = 1, evaluationExpiry = null
       } } };
   const service = createPromotionService(ports);
   const initial = Array.from({ length: pointers }, (_, i) => ({ pointerId: `pointer-${i}`, version: 0, hostSessionId: context.hostSessionId,
-    scope, active: null, promoted: null, snapshot: artifact(`base snapshot ${i}`, 'HostSnapshot') }));
+    scope, active: null, promoted: null, snapshot: artifact(`base snapshot ${i}`, 'HostSnapshot', { expiresAt: baseExpiry }) }));
   unwrap(await service.initialize(registry, initial));
   const state = () => unwrap(service.inspect());
   const pointer = (index = 0) => state().pointers[index];

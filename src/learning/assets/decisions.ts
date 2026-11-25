@@ -7,7 +7,7 @@ import type { StoreResult } from '../../kernel/store/index.js';
 import { earliestExpiry, findRevision, sameRevision } from './identity.js';
 import { globalState, invalidation, qualification } from './qualification.js';
 import { appendEvent } from './registry.js';
-import type { ActivationReceipt, AssetRef, AssetRevision, DecisionInput, EvaluationReceipt, RegistryPorts, RegistrySnapshot } from './types.js';
+import type { ActivationReceipt, AssetRef, AssetRevision, DecisionInput, DecisionMode, EvaluationReceipt, RegistryPorts, RegistrySnapshot } from './types.js';
 
 /** Registry-internal evaluation reads never flow into the public qualification response. */
 export function readRegistryEvidence<K extends DefName>(ref: ArtifactRef, name: K, at: number, ports: Pick<RegistryPorts, 'artifacts'>): StoreResult<Decoded<K>> {
@@ -30,21 +30,27 @@ const object = readRegistryEvidence;
 export function validateDecisionTransition(snapshot: RegistrySnapshot, asset: AssetRef,
   kind: string, outcome: string, evidenceRef: ArtifactRef | null): StoreResult<true> {
   if (evidenceRef === null) return storeFail('EFK_ASSET_QUALIFICATION_INVALID', 'asset transition requires retained decision evidence');
-  const expected: Readonly<Record<string, string>> = { candidate: 'staged', promotion: 'validated', activation: 'promoted' };
+  const expected: Readonly<Record<string, readonly string[]>> = {
+    candidate: ['staged'], promotion: ['validated', 'promoted', 'active'], activation: ['promoted', 'active'],
+  };
   const outcomes: Readonly<Record<string, string>> = { candidate: 'validated', promotion: 'promoted', activation: 'active' };
   if (!Object.hasOwn(expected, kind) || !snapshot.history.some(e => sameRevision(e.asset, asset)) ||
-    globalState(snapshot, asset) !== expected[kind] || outcome !== outcomes[kind]) {
+    !expected[kind].includes(globalState(snapshot, asset)) || outcome !== outcomes[kind]) {
     return storeFail('EFK_ASSET_QUALIFICATION_INVALID', 'illegal asset transition; evaluation, promotion and activation are separate');
   }
   return storeOk(true);
 }
 const setIdentity = (values: readonly unknown[]): string => canonical(values.map(v => canonical(v)).sort());
-function evaluation(revision: AssetRevision, ref: ArtifactRef, input: DecisionInput, ports: RegistryPorts): StoreResult<EvaluationReceipt> {
+function evaluation(revision: AssetRevision, ref: ArtifactRef, input: DecisionInput, ports: RegistryPorts, mode: DecisionMode): StoreResult<EvaluationReceipt> {
   const loaded = object(ref, 'EvaluationReceipt', input.at, ports); if (!loaded.ok) return loaded;
   const receipt = loaded.value as EvaluationReceipt;
   const c = revision.compatibility;
-  if (!sameRevision(receipt.candidate as AssetRef, revision.candidate.asset) ||
-    receipt.baseDigest !== input.context.baseDigest || c.repositories.some(r => r.baseDigest !== receipt.baseDigest) ||
+  const repoPinned = c.policy?.repository !== 'repo-scoped' && c.repositories.every(r => r.baseDigest !== null && r.baseDigest !== '*');
+  const baseMatches = repoPinned
+    ? (receipt.baseDigest === input.context.baseDigest && c.repositories.every(r => r.baseDigest === receipt.baseDigest))
+    : c.repositories.some(r => (r.repoId === input.context.repoId || r.repoId === '*') &&
+      (r.baseDigest === null || r.baseDigest === '*' || r.baseDigest === receipt.baseDigest));
+  if (!sameRevision(receipt.candidate as AssetRef, revision.candidate.asset) || !baseMatches ||
     setIdentity(receipt.dependencyRefs) !== setIdentity(revision.candidate.dependencies) ||
     canonical(receipt.protocolRef) !== canonical(c.protocolRef) ||
     setIdentity(receipt.hostManifestRefs) !== setIdentity(c.hosts.map(h => h.manifestRef)) ||
@@ -53,9 +59,17 @@ function evaluation(revision: AssetRevision, ref: ArtifactRef, input: DecisionIn
     return storeFail('EFK_ASSET_QUALIFICATION_INVALID', 'evaluation does not bind the complete asset/base/dependencies/protocol/host/model/evidence');
   }
   const judgements = receipt.requiredJudgements;
-  if (judgements.some(j => j.verdict !== 'positive' || j.cellStatus !== 'complete' || j.look !== 'CONFIRMATORY_LOOK' ||
-    j.guardrailCost !== 'passed' || j.guardrailWall !== 'passed' || j.guardrailTruncation !== 'passed' ||
-    canonical(j.protocolRef) !== canonical(c.protocolRef))) {
+  const badJudgement = judgements.some(j => {
+    if (canonical(j.protocolRef) !== canonical(c.protocolRef) || j.cellStatus !== 'complete') return true;
+    if (mode === 'confirmatory' || j.look === 'CONFIRMATORY_LOOK') {
+      return j.verdict !== 'positive' || j.look !== 'CONFIRMATORY_LOOK' ||
+        j.guardrailCost !== 'passed' || j.guardrailWall !== 'passed' || j.guardrailTruncation !== 'passed';
+    }
+    // Non-RCT trial path: never fabricates CONFIRMATORY_LOOK, forbids negative/failed guardrails.
+    return !['positive', 'exploratory_only'].includes(j.verdict) ||
+      j.guardrailCost === 'failed' || j.guardrailWall === 'failed' || j.guardrailTruncation === 'failed';
+  });
+  if (badJudgement) {
     return storeFail('EFK_ASSET_QUALIFICATION_INVALID', 'required evaluation or promotion guardrails are not qualified');
   }
   const refs = [receipt.protocolRef, ...receipt.dataSplitRefs, ...receipt.hostManifestRefs, ...receipt.evidenceRefs,
@@ -66,6 +80,8 @@ function evaluation(revision: AssetRevision, ref: ArtifactRef, input: DecisionIn
   return storeOk(receipt);
 }
 export function recordDecision(snapshot: RegistrySnapshot, input: DecisionInput, ports: RegistryPorts): StoreResult<RegistrySnapshot> {
+  const mode: DecisionMode = input.mode ?? 'confirmatory';
+  if (!['confirmatory', 'trial'].includes(mode)) return storeFail('EFK_SCHEMA_INVALID', 'invalid decision mode');
   const ref = decode('AssetRef', input.asset); if (!ref.ok) return ref;
   const time = decode('Instant', input.at); if (!time.ok) return time;
   const revision = findRevision(snapshot, input.asset);
@@ -92,7 +108,7 @@ export function recordDecision(snapshot: RegistrySnapshot, input: DecisionInput,
     if (evidence.producer.kind !== 'evaluator' || canonical(d.evaluationProtocolRef) !== canonical(revision.compatibility.protocolRef)) {
       return storeFail('EFK_DECISION_AUTHORITY_DENIED', 'evaluation receipt/protocol must be independently attributable');
     }
-    const evaluated = evaluation(revision, evidence, input, ports); if (!evaluated.ok) return evaluated;
+    const evaluated = evaluation(revision, evidence, input, ports, mode); if (!evaluated.ok) return evaluated;
     const e = evaluated.value;
     expiresAt = earliestExpiry([input.decisionRef, evidence, e.protocolRef, ...e.dataSplitRefs, ...e.hostManifestRefs,
       ...e.evidenceRefs, ...e.requiredJudgements.flatMap(j => [j.analysisRef, j.protocolRef])]);
@@ -135,9 +151,12 @@ export function recordDecision(snapshot: RegistrySnapshot, input: DecisionInput,
     for (const snapshotRef of [a.previousSnapshot, a.newSnapshot]) {
       const bytes = readArtifact(snapshotRef, 'asset-staging', input.at, ports.artifacts); if (!bytes.ok) return bytes;
     }
-    const prior = snapshot.history.filter(e => sameRevision(e.asset, input.asset) && e.state === 'active' &&
+    const prior = snapshot.history.filter(e => e.asset.assetId === input.asset.assetId &&
+      canonical(e.asset.protocol) === canonical(input.asset.protocol) && e.state === 'active' &&
       e.context!.hostSessionId === input.context.hostSessionId && canonical(e.context!.scope) === canonical(input.context.scope)).at(-1);
-    if (prior !== undefined) {
+    const mustChainPrior = prior !== undefined &&
+      (globalState(snapshot, prior.asset) !== 'revoked' || globalState(snapshot, input.asset) === 'active');
+    if (mustChainPrior) {
       const oldDecision = object(prior.evidenceRef!, 'DecisionRecord', input.at, ports); if (!oldDecision.ok) return oldDecision;
       const oldReceipt = object(oldDecision.value.activationReceiptRef as ArtifactRef, 'ActivationReceipt', input.at, ports);
       if (!oldReceipt.ok) return oldReceipt;

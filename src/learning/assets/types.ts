@@ -31,12 +31,20 @@ export type ActivationReceipt = Omit<Decoded<'ActivationReceipt'>,
   readonly newSnapshot: ArtifactRef | null; readonly evaluationRef: ArtifactRef;
 };
 export type AssetCategory = 'graph-template' | 'strategy' | 'experience' | 'skill' | 'tool' | 'code-patch';
+export interface CompatibilityPolicy {
+  readonly repository?: 'exact' | 'repo-scoped';
+  readonly task?: 'exact' | 'family' | 'any';
+  readonly host?: 'exact' | 'host-id';
+  readonly model?: 'exact' | 'provider-model';
+}
 export interface Compatibility {
   readonly hosts: readonly { readonly hostId: string; readonly version: string; readonly manifestRef: ArtifactRef }[];
   readonly models: readonly ModelBinding[];
-  readonly repositories: readonly { readonly repoId: string; readonly baseDigest: string }[];
+  readonly repositories: readonly { readonly repoId: string; readonly baseDigest: string | null }[];
   readonly taskIds: readonly string[];
   readonly protocolRef: ArtifactRef;
+  readonly taskFamilies?: readonly string[];
+  readonly policy?: CompatibilityPolicy;
 }
 /** Local immutable metadata, not an extension of the frozen CapabilityAsset wire schema. */
 export interface AssetRevision {
@@ -48,6 +56,7 @@ export interface QualificationContext {
   readonly hostId: string; readonly hostVersion: string; readonly hostManifestRef: ArtifactRef;
   readonly hostSessionId: string; readonly model: ModelBinding;
   readonly repoId: string; readonly baseDigest: string; readonly taskId: string;
+  readonly taskFamily?: string;
   readonly scope: Scope; readonly at: number;
 }
 export interface RegistryEvent {
@@ -71,7 +80,9 @@ export interface RegistryPorts {
   authorize(action: 'promote' | 'activate' | 'revoke', asset: AssetRef,
     context: QualificationContext | null, authorizationRef: string | null, at: number): StoreResult<true>;
 }
+export type DecisionMode = 'confirmatory' | 'trial';
 export interface DecisionInput {
   readonly asset: AssetRef; readonly decisionRef: ArtifactRef;
   readonly context: QualificationContext; readonly at: number;
+  readonly mode?: DecisionMode;
 }

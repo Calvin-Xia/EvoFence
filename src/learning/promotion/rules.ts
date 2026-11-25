@@ -5,12 +5,19 @@ import { sameRevision } from '../assets/index.js';
 import type { AssetRef, QualificationContext } from '../assets/index.js';
 import type { AssetPointer, PromotionPorts, PromotionRule, PromotionState } from './types.js';
 
+export function ruleAllowsSession(rule: PromotionRule, hostSessionId: string): boolean {
+  return rule.hostSessionId === '*' ||
+    rule.hostSessionId === hostSessionId ||
+    (rule.hostSessionIds?.includes(hostSessionId) ?? false) ||
+    (rule.hostSessionIds?.includes('*') ?? false);
+}
+
 export function authorize(ports: PromotionPorts, ruleId: string, action: 'promote' | 'activate' | 'revoke',
   asset: AssetRef, context: QualificationContext, temporary: boolean): StoreResult<PromotionRule> {
   const loaded = ports.policy.rule(ruleId); if (!loaded.ok) return loaded;
   if (loaded.value === null) return storeFail('EFK_AUTHORITY_DENIED', 'no preauthorized promotion rule');
   const rule = loaded.value;
-  if (rule.ruleId !== ruleId || rule.hostSessionId !== context.hostSessionId ||
+  if (rule.ruleId !== ruleId || !ruleAllowsSession(rule, context.hostSessionId) ||
     !rule.assets.some(ref => sameRevision(ref, asset)) || (temporary && !rule.allowTemporary)) {
     return storeFail('EFK_AUTHORITY_DENIED', 'preauthorization does not bind this revision/session/origin');
   }

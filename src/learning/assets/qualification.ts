@@ -5,10 +5,13 @@ import type { StoreResult } from '../../kernel/store/index.js';
 import { canonical } from '../../kernel/store/index.js';
 import { compatible, validateContext } from './compatibility.js';
 import { earliestExpiry, findRevision, sameRevision } from './identity.js';
-import type { AssetRef, AssetRevision, AssetState, Qualification, QualificationContext, RegistrySnapshot } from './types.js';
+import type { AssetRef, AssetRevision, AssetState, CompatibilityPolicy, Qualification, QualificationContext, RegistrySnapshot } from './types.js';
 
-export function globalState(snapshot: RegistrySnapshot, ref: AssetRef): Exclude<AssetState, 'active'> {
-  return snapshot.history.filter(e => sameRevision(e.asset, ref) && e.state !== 'active').at(-1)!.state as Exclude<AssetState, 'active'>;
+export function globalState(snapshot: RegistrySnapshot, ref: AssetRef): AssetState {
+  const events = snapshot.history.filter(e => sameRevision(e.asset, ref));
+  const last = events.at(-1)!.state;
+  if (last === 'revoked') return 'revoked';
+  return events.some(e => e.state === 'active') ? 'active' : last;
 }
 /** Dependencies are pinned to already registered immutable revisions, so the graph is acyclic. */
 export function invalidation(snapshot: RegistrySnapshot, revision: AssetRevision, at: number): ErrorCode[] {
@@ -30,28 +33,31 @@ export function invalidation(snapshot: RegistrySnapshot, revision: AssetRevision
   }
   return [...new Set(reasons)].sort();
 }
-function query(snapshot: RegistrySnapshot, revision: AssetRevision, c: QualificationContext): Qualification {
+function query(snapshot: RegistrySnapshot, revision: AssetRevision, c: QualificationContext, policy?: CompatibilityPolicy): Qualification {
   const ref = revision.candidate.asset;
   const state = globalState(snapshot, ref);
   const reasons = invalidation(snapshot, revision, c.at);
-  if (!compatible(revision, c)) reasons.push('EFK_ASSET_SCOPE_DENIED');
-  const deps = revision.candidate.dependencies.map(dep => query(snapshot, findRevision(snapshot, dep)!, c));
+  if (!compatible(revision, c, policy)) reasons.push('EFK_ASSET_SCOPE_DENIED');
+  const deps = revision.candidate.dependencies.map(dep => query(snapshot, findRevision(snapshot, dep)!, c, policy));
   for (const dep of deps) reasons.push(...dep.reasons);
-  const eligible = (state === 'promoted') && reasons.length === 0 && deps.every(d => d.eligible);
+  const eligible = (state === 'promoted' || state === 'active') && reasons.length === 0 && deps.every(d => d.eligible);
   const active = eligible && deps.every(d => d.usable) && snapshot.history.some(e =>
     sameRevision(e.asset, ref) && e.state === 'active' && e.at <= c.at && (e.expiresAt === null || c.at < e.expiresAt) &&
     canonical({ ...e.context, at: 0 }) === canonical({ ...c, at: 0 }));
   const unknown = state === 'staged' || state === 'validated' || deps.some(d => d.validity === 'unknown');
   if (unknown) reasons.push('EFK_ASSET_QUALIFICATION_INVALID');
-  return { assetId: ref.assetId, revision: ref.revision, digest: ref.digest, state: active ? 'active' : state,
+  return { assetId: ref.assetId, revision: ref.revision, digest: ref.digest,
+    state: active ? 'active' : state === 'active' ? 'promoted' : state,
     validity: reasons.some(r => r !== 'EFK_ASSET_QUALIFICATION_INVALID') ? 'invalid' : unknown ? 'unknown' : 'valid',
     eligible, usable: active, reasons: [...new Set(reasons)].sort() };
 }
 /** No clock/store callbacks, mutation, latest lookup or private evidence references in this read view. */
-export function qualification(snapshot: RegistrySnapshot, ref: AssetRef, context: QualificationContext): StoreResult<Qualification> {
+export function qualification(
+  snapshot: RegistrySnapshot, ref: AssetRef, context: QualificationContext, policy?: CompatibilityPolicy,
+): StoreResult<Qualification> {
   const decoded = decode('AssetRef', ref); if (!decoded.ok) return decoded;
   const checked = validateContext(context); if (!checked.ok) return checked;
   const revision = findRevision(snapshot, ref);
   if (revision === undefined) return storeFail('EFK_ASSET_QUALIFICATION_INVALID', 'asset revision is not registered');
-  return storeOk(query(snapshot, revision, context));
+  return storeOk(query(snapshot, revision, context, policy));
 }
