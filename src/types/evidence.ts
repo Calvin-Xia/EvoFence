@@ -113,6 +113,8 @@ export interface EvidenceGateInput {
   direction: ObjectiveDirection;
   /** `objective.min_delta`. */
   min_delta: number;
+  /** Defaults to `true`; when `false`, an empty `objective.command` allows correctness-only acceptance. */
+  require_objective_improvement?: boolean;
 }
 
 /** The `evidence_ok` flag stored on the final `gate.decision`: every condition must hold. */

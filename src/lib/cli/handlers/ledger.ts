@@ -5,19 +5,20 @@
  * only opens it read-only for those three actions, so `export` keeps the read-write open and the
  * "a missing ledger is created" behaviour). Exit code `1` when the chain fails verification.
  */
-import { readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { EvoFenceError } from '../../errors.js';
 import { repositoryRoot } from '../../git.js';
 import { Ledger, ledgerPath, verifyBundle } from '../../ledger.js';
 import { jsonDocument, repoRelativePath } from '../output.js';
-import { positional, stringOption, type CommandContext } from './context.js';
+import { openReadOnlyLedger, positional, stringOption, type CommandContext } from './context.js';
 
 const READ_ONLY_ACTIONS = new Set(['show', 'verify', 'recent']);
 
 async function withLedger<T>(context: CommandContext, action: string, run: (ledger: Ledger, root: string) => Promise<T> | T): Promise<T> {
   const root = await repositoryRoot(context.cwd);
-  const ledger = new Ledger(ledgerPath(root), { readOnly: READ_ONLY_ACTIONS.has(action) });
+  const file = ledgerPath(root);
+  const ledger = READ_ONLY_ACTIONS.has(action) ? openReadOnlyLedger(file) : new Ledger(file);
   try {
     return await run(ledger, root);
   } finally {
@@ -33,7 +34,7 @@ export async function commandLedgerShow(context: CommandContext): Promise<number
   });
 }
 
-/** `ledger verify` — hash-chain verification (a downstream DoD entry point). */
+/** `ledger verify` — integrity verification (hash chain, JSON payloads, generations & state). */
 export async function commandLedgerVerify(context: CommandContext): Promise<number> {
   const bundle = stringOption(context, 'bundle');
   if (bundle !== undefined) {
@@ -50,7 +51,7 @@ export async function commandLedgerVerify(context: CommandContext): Promise<numb
   }
 
   return withLedger(context, 'verify', (ledger) => {
-    const result = ledger.verify();
+    const result = ledger.verifyIntegrity();
     context.stdout(jsonDocument(result));
     return result.valid ? 0 : 1;
   });
@@ -65,14 +66,37 @@ export async function commandLedgerRecent(context: CommandContext): Promise<numb
   });
 }
 
+async function writeDefaultExport(root: string, payload: string): Promise<string> {
+  const dateStamp = new Date().toISOString().slice(0, 10);
+  const dir = path.join(root, '.evofence');
+  await mkdir(dir, { recursive: true });
+  for (let suffix = 0; ; suffix += 1) {
+    const name = suffix === 0 ? `experiment-${dateStamp}.json` : `experiment-${dateStamp}-${suffix}.json`;
+    const candidate = path.join(dir, name);
+    try {
+      await writeFile(candidate, payload, { flag: 'wx', mode: 0o600 });
+      return candidate;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST') continue;
+      throw error;
+    }
+  }
+}
+
 /**
  * `ledger export [file]` — write the bundle to a NEW file (`wx`, mode 0600) and report the path.
  * Shared with `experiment export`, which only differs in the default filename (0.3.0).
  */
 export async function exportLedger(context: CommandContext, value: string | undefined): Promise<number> {
   return withLedger(context, 'export', async (ledger, root) => {
-    const output = path.resolve(context.cwd, value ?? `.evofence/experiment-${new Date().toISOString().slice(0, 10)}.json`);
-    await writeFile(output, `${JSON.stringify(ledger.export(), null, 2)}\n`, { flag: 'wx', mode: 0o600 });
+    const payload = `${JSON.stringify(ledger.export(), null, 2)}\n`;
+    let output: string;
+    if (value === undefined) {
+      output = await writeDefaultExport(root, payload);
+    } else {
+      output = path.resolve(context.cwd, value);
+      await writeFile(output, payload, { flag: 'wx', mode: 0o600 });
+    }
     const relative = repoRelativePath(root, output);
     if (context.json) context.stdout(jsonDocument({ exported: relative }));
     else context.stdout(`Experiment evidence exported to ${relative}\n`);

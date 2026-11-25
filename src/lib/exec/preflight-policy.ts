@@ -65,7 +65,8 @@ export function checkAdapterIsolation(
   allowUnisolatedAgent: boolean,
   stage: 'preflight' | 'dispatch',
 ): PreflightRefusal | null {
-  if (stage === 'dispatch' && adapter === 'opencode' && !allowUnisolatedAgent) {
+  void stage;
+  if (adapter === 'opencode' && !allowUnisolatedAgent) {
     return refusal(
       'OPEN_CODE_SANDBOX_REQUIRED',
       'OpenCode does not provide an OS security sandbox. Re-run with --allow-unisolated-agent only if you accept that boundary, or launch OpenCode in a Docker/VM sandbox.',

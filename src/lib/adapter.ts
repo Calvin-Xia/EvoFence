@@ -12,9 +12,29 @@
  */
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { platform } from 'node:os';
 import { runProcess } from './process.js';
 import type { EnvironmentValues } from './process.js';
+
+/** Provider auth env vars explicitly passed through to configured agent adapters. */
+export const ADAPTER_AUTH_ENV_ALLOWLIST: readonly string[] = [
+  'OPENAI_API_KEY',
+  'CODEX_API_KEY',
+  'AZURE_OPENAI_API_KEY',
+  'ANTHROPIC_API_KEY',
+  'ANTHROPIC_AUTH_TOKEN',
+  'CLAUDE_CODE_OAUTH_TOKEN',
+  'CLAUDE_API_KEY',
+  'GEMINI_API_KEY',
+  'GOOGLE_API_KEY',
+  'DEEPSEEK_API_KEY',
+  'OPENROUTER_API_KEY',
+  'GROQ_API_KEY',
+  'MISTRAL_API_KEY',
+  'XAI_API_KEY',
+  'PI_API_KEY',
+  'PI_CODING_AGENT_KEY',
+  'OPENCODE_API_KEY',
+];
 import { EvoFenceError } from './exec/errors.js';
 import { claudeCodeArgs, codexArgs, openCodeArgs, piArgs } from './exec/adapter-args.js';
 import { createAdapterUsageMonitor } from './exec/adapter-monitor.js';
@@ -108,7 +128,7 @@ export async function runAgentAdapter({ name, command, model, agent, cwd, phase 
     timeoutMs,
     maxOutputBytes,
     env,
-    shell: platform() === 'win32',
+    passEnv: ADAPTER_AUTH_ENV_ALLOWLIST,
     ...(usageMonitor ? {
       onChunk: (stream: 'stdout' | 'stderr', chunk: string) => stream === 'stdout' ? (usageMonitor.push(chunk) ?? undefined) : undefined,
       stopGraceMs: 0,

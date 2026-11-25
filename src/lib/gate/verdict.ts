@@ -19,7 +19,7 @@ import type { EvidenceGateJudgement } from './evidence.js';
 /** An evidence verdict, plus the extra fields the `gate.decision` payload carries. */
 export interface EvidenceVerdict extends GateVerdict {
   risk?: RiskAssessment;
-  improvement?: number;
+  improvement?: number | null;
   min_delta?: number;
   private_regressions?: true;
 }
@@ -47,13 +47,19 @@ function inputWasMissing(reason: GateReason | null): boolean {
 export function verdictForEvidence(
   judgement: EvidenceGateJudgement,
   risk: RiskAssessment | null | undefined,
+  requireObjectiveImprovement = true,
 ): EvidenceVerdict {
   if (inputWasMissing(judgement.reason)) return { decision: 'QUARANTINE', reason: 'GATE_INPUT_MISSING' };
+  if (judgement.reason === 'EVIDENCE_BUNDLE_INCONSISTENT') return { decision: 'QUARANTINE', reason: 'EVIDENCE_BUNDLE_INCONSISTENT' };
   if (!judgement.all_public_passed) return { decision: 'REJECT', reason: 'PUBLIC_TEST_FAILURE' };
   if (!judgement.all_private_within_tolerance) return { decision: 'REJECT', reason: 'HIDDEN_REGRESSION', private_regressions: true };
   if (!judgement.objective_valid) return { decision: 'QUARANTINE', reason: 'OBJECTIVE_SCORE_INVALID' };
-  if (judgement.comparison === null) return { decision: 'QUARANTINE', reason: 'OBJECTIVE_SCORE_INVALID' };
-  if (!judgement.comparison.meets_min_delta) {
+  if (judgement.comparison === null) {
+    if (requireObjectiveImprovement) return { decision: 'QUARANTINE', reason: 'OBJECTIVE_SCORE_INVALID' };
+    if (!risk) return { decision: 'QUARANTINE', reason: 'RISK_ASSESSMENT_MISSING' };
+    return { ...verdictForRisk(risk.band, risk), improvement: null };
+  }
+  if (requireObjectiveImprovement && !judgement.comparison.meets_min_delta) {
     return {
       decision: 'REJECT',
       reason: 'NO_PRACTICAL_IMPROVEMENT',

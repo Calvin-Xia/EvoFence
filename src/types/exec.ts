@@ -38,7 +38,7 @@ import type { GenerationRecord } from './ledger.js';
 export type AdapterPhase = 'proposal' | 'implementation';
 
 /** Which evidence pass ran; also the artifact filename prefix. */
-export type EvidencePhase = 'baseline' | 'candidate';
+export type EvidencePhase = 'baseline' | 'candidate' | 'manual';
 
 /**
  * Why the process runner was stopped early, as seen in `stop_reason`.

@@ -29,6 +29,49 @@ function object(value: unknown, keys: readonly string[]): Record<string, unknown
 function array(value: unknown): unknown[] { if (!Array.isArray(value)) invalid(); return value; }
 function wire(name: DefName, value: unknown): void { checked(decode(name, value)); }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+function nonNegInt(value: unknown, min = 0): boolean {
+  return Number.isSafeInteger(value) && (value as number) >= min;
+}
+function validateGrants(raw: unknown): void {
+  for (const item of array(raw)) {
+    const g = object(item, ['grantId', 'rootAuthorityRef', 'scope', 'budget', 'issuedEpoch', 'expiresAt', 'remainingDepth', 'maxConcurrency', 'revocationEpoch', 'revoked']);
+    wire('Id', g.grantId);
+    wire('Id', g.rootAuthorityRef);
+    wire('Scope', g.scope);
+    wire('BudgetPolicy', g.budget);
+    wire('Instant', g.expiresAt);
+    if (!nonNegInt(g.issuedEpoch, 1) || !nonNegInt(g.remainingDepth) || !nonNegInt(g.maxConcurrency, 1)
+      || !nonNegInt(g.revocationEpoch) || typeof g.revoked !== 'boolean') invalid();
+  }
+}
+function validateOperations(raw: unknown): void {
+  if (!isPlainObject(raw)) invalid();
+  for (const [nodeId, entry] of Object.entries(raw)) {
+    if (typeof nodeId !== 'string' || !nodeId) invalid();
+    const op = object(entry, ['kind', 'inputRefs', 'payload']);
+    if (typeof op.kind !== 'string' || !op.kind) invalid();
+    for (const ref of array(op.inputRefs)) wire('ArtifactRef', ref);
+    wire('EffectPayload', op.payload);
+  }
+}
+function validateRequests(raw: unknown, sessionId: unknown): void {
+  for (const item of array(raw)) {
+    const req = object(item, ['sessionId', 'requestId', 'expectedRevision', 'epoch', 'events', 'effects', 'receipts']);
+    wire('Id', req.sessionId);
+    wire('Id', req.requestId);
+    if (req.sessionId !== sessionId || !nonNegInt(req.expectedRevision) || !nonNegInt(req.epoch, 1)) invalid();
+    for (const row of array(req.events)) {
+      if (!isPlainObject(row) || Object.hasOwn(row, 'sequence') || Object.hasOwn(row, 'revision')) invalid();
+      wire('Event', { sequence: 1, revision: 1, ...row });
+    }
+    for (const row of array(req.effects)) wire('Effect', row);
+    for (const row of array(req.receipts)) wire('Receipt', row);
+  }
+}
+
 /** All supplied metadata is validated at this external JSON boundary, then replay owns state. */
 export function openReviewExport(input: unknown) {
   const bundle = object(input, ['version', 'seed', 'session', 'artifacts', 'registry', 'assetContext', 'decisionLinks', 'at']);
@@ -36,8 +79,8 @@ export function openReviewExport(input: unknown) {
   wire('Instant', bundle.at);
   const rawSeed = object(bundle.seed, ['sessionId', 'graph', 'graphRef', 'policy', 'reservePerRequest', 'grants', 'operations']);
   wire('Id', rawSeed.sessionId); wire('GraphRef', rawSeed.graphRef); wire('BudgetPolicy', rawSeed.policy);
-  array(rawSeed.grants);
-  if (rawSeed.operations === null || typeof rawSeed.operations !== 'object' || Array.isArray(rawSeed.operations)) invalid();
+  validateGrants(rawSeed.grants);
+  validateOperations(rawSeed.operations);
   const compiled = compileGraph(rawSeed.graph);
   if (!compiled.ok) throw new EvoFenceError(compiled.error.code, 'Session review graph could not be compiled.');
   if (!Number.isSafeInteger(rawSeed.reservePerRequest) || (rawSeed.reservePerRequest as number) < 1) invalid();
@@ -53,6 +96,7 @@ export function openReviewExport(input: unknown) {
   for (const row of array(session.events)) wire('Event', row);
   for (const row of array(session.effects)) wire('Effect', row);
   for (const row of array(session.receipts)) wire('Receipt', row);
+  validateRequests(session.requests, session.sessionId);
   const store = createMemoryEventStore({ digest });
   checked(store.restoreSession(session as unknown as ExportedSession));
   const artifacts = createMemoryArtifactStore({ digest });

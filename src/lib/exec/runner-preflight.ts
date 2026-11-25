@@ -17,13 +17,16 @@ import { Ledger, ledgerPath } from '../ledger.js';
 import { ensureDirectory } from '../fs.js';
 import { EvoFenceError } from './errors.js';
 import { requireEvidenceConfigured } from '../policy.js';
-import { canTerminateProcessTree } from '../process.js';
-import { createRunId, headSha, repositoryRoot } from '../git.js';
+import { evaluateBudgetGate, evaluateIsolationGate } from '../gate/index.js';
+import { adapterCommand } from '../adapter.js';
+import { canTerminateProcessTree, resolveExecutableOnPath } from '../process.js';
+import { createRunId, hasHeadCommit, headSha, pruneWorktrees, repositoryRoot } from '../git.js';
 import { currentPolicyHashes } from './runner-events.js';
 import { ensurePrivateIgnored } from './runner-candidate.js';
 import { parseNumericBudget, usdFromMicros } from './budget.js';
 import {
   checkAdapterIsolation,
+  checkAdapterName,
   checkClaudeTokenBudget,
   checkCostBudget,
   checkHoldoutExposure,
@@ -57,6 +60,10 @@ export async function prepareRun(options: RunEvolutionOptions): Promise<RunConte
   if (holdoutRefusal) {
     throw new EvoFenceError(holdoutRefusal.code, holdoutRefusal.message);
   }
+  const adapterRefusal = checkAdapterName(adapter);
+  if (adapterRefusal) {
+    throw new EvoFenceError(adapterRefusal.code, adapterRefusal.message);
+  }
   let costLimitMicros: number | null = null;
   const costPolicy = checkCostBudget(contract.budgets.max_usd, adapter);
   if (costPolicy.refusal) {
@@ -71,12 +78,15 @@ export async function prepareRun(options: RunEvolutionOptions): Promise<RunConte
   if (claudeTokenRefusal) {
     throw new EvoFenceError(claudeTokenRefusal.code, claudeTokenRefusal.message);
   }
+  const canTerminateTree = (contract.budgets.max_tokens !== null || costLimitMicros !== null)
+    ? await canTerminateProcessTree()
+    : true;
   if (contract.budgets.max_tokens !== null) {
     const processRefusal = checkProcessTree(
       contract.budgets.max_tokens,
       null,
       adapter,
-      await canTerminateProcessTree(),
+      canTerminateTree,
     );
     if (processRefusal) {
       throw new EvoFenceError(processRefusal.code, processRefusal.message);
@@ -87,38 +97,82 @@ export async function prepareRun(options: RunEvolutionOptions): Promise<RunConte
       null,
       costLimitMicros,
       adapter,
-      await canTerminateProcessTree(),
+      canTerminateTree,
     );
     if (processRefusal) {
       throw new EvoFenceError(processRefusal.code, processRefusal.message);
     }
   }
   await ensurePrivateIgnored(root);
+  const isolationGate = evaluateIsolationGate({
+    expected_metadata: null,
+    observed_metadata: null,
+    holdout_ignored: holdout.length > 0 ? true : undefined,
+    unisolated_agent_accepted: allowUnisolatedAgent,
+    readable_holdout_accepted: allowReadableHoldout,
+    adapter_requires_sandbox: adapter === 'opencode',
+  });
+  if (!isolationGate.passed) {
+    throw new EvoFenceError(isolationGate.reason ?? 'ISOLATION_FAILED', 'Isolation preflight gate rejected the run.');
+  }
+  if (!adapterRunner) {
+    const command = adapterCommand(config, adapter);
+    if (!resolveExecutableOnPath(command)) {
+      throw new EvoFenceError('ADAPTER_COMMAND_NOT_FOUND', `Adapter "${adapter}" command was not found on PATH: ${command}`, { adapter, command });
+    }
+  }
 
   const limitIterations = parseNumericBudget(iterations, contract.budgets.max_iterations, '--iterations');
   const wallClockLimit = parseNumericBudget(maxWallClockMs, contract.budgets.max_wall_clock_ms, '--max-wall-clock-ms');
-  const deadlineAt = Date.now() + wallClockLimit;
+  const runStartedAt = Date.now();
+  const deadlineAt = runStartedAt + wallClockLimit;
+  const budgetGate = evaluateBudgetGate({
+    limits: {
+      ...contract.budgets,
+      max_iterations: limitIterations,
+      max_wall_clock_ms: wallClockLimit,
+    },
+    observed_tokens: 0,
+    observed_usd_micros: costLimitMicros === null ? null : 0,
+    cost_total_unknown: false,
+    deadline_at: deadlineAt,
+    failed_candidates: 0,
+    consecutive_no_improvement: 0,
+    can_terminate_process_tree: canTerminateTree,
+  }, runStartedAt);
+  if (!budgetGate.passed) {
+    throw new EvoFenceError(budgetGate.reason ?? 'INVALID_BUDGET', 'Budget preflight gate rejected the run.', { missing: budgetGate.missing });
+  }
   const initialHashes = await currentPolicyHashes(root);
   const runId = createRunId();
   const ledger = new Ledger(ledgerPath(root));
-  const integrity = ledger.verify();
+  const integrity = ledger.verifyIntegrity();
   if (!integrity.valid) {
     ledger.close();
-    throw new EvoFenceError('LEDGER_CORRUPT', `SQLite ledger hash chain failed at event ${integrity.sequence}.`);
+    throw new EvoFenceError('LEDGER_CORRUPT', `SQLite ledger integrity verification failed at event ${integrity.sequence}.`);
   }
 
+  await pruneWorktrees(root);
   const tempParent = worktreeTempParent(root);
   const runTempRoot = runTempRootPath(tempParent, runId);
   await ensureDirectory(runTempRoot);
-  const runStartedAt = Date.now();
   const activeGeneration = ledger.activeGeneration();
+  let activeSha = activeGeneration?.sha;
+  if (!activeSha) {
+    if (!await hasHeadCommit(root)) {
+      ledger.close();
+      throw new EvoFenceError('UNBORN_HEAD', 'Repository has no commits yet (unborn HEAD). Create an initial commit before running EvoFence.');
+    }
+    activeSha = await headSha(root);
+  }
   const tokenLimit = contract.budgets.max_tokens;
   const state: RunState = {
     failureCount: 0,
     noImprovementCount: 0,
     activeGeneration,
-    activeSha: activeGeneration?.sha ?? await headSha(root),
+    activeSha,
     baselineScore: null,
+    baselineEvidence: null,
     observedTokens: 0,
     observedCostMicros: 0,
     costTotalUnknown: false,

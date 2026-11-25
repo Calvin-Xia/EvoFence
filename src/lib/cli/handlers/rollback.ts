@@ -15,8 +15,8 @@ export async function commandRollback(context: CommandContext): Promise<number> 
   const root = await repositoryRoot(context.cwd);
   const ledger = new Ledger(ledgerPath(root));
   try {
-    const integrity = ledger.verify();
-    if (!integrity.valid) throw new EvoFenceError('LEDGER_CORRUPT', `SQLite ledger hash chain failed at event ${integrity.sequence}.`);
+    const integrity = ledger.verifyIntegrity();
+    if (!integrity.valid) throw new EvoFenceError('LEDGER_CORRUPT', `SQLite ledger integrity verification failed at event ${integrity.sequence}.`);
     const generation = ledger.rollback(generationId);
     await setActiveGenerationRef(root, generation.sha);
     if (context.json) context.stdout(jsonDocument({ generation_id: generationId, sha: generation.sha, working_tree_changed: false }));

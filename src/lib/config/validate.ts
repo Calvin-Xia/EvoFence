@@ -193,15 +193,31 @@ function documentIssues(kind: ConfigDocumentKind, normalized: Record<string, unk
     })();
     case 'experiment': return ((): Issues => {
       const issues: Issues = [];
-      leaf(normalized.goal_file, 'goal_file', INVALID_EXPERIMENT, issues, (v) => typeof v === 'string', 'goal_file must be a string.');
-      if (normalized.adapter !== undefined && typeof normalized.adapter !== 'string') {
-        issues.push({ path: 'adapter', code: INVALID_EXPERIMENT, message: 'adapter must be a string.' });
+      leaf(
+        normalized.goal_file,
+        'goal_file',
+        INVALID_EXPERIMENT,
+        issues,
+        (v) => typeof v === 'string' && v.trim().length > 0,
+        'goal_file must be a non-empty string.',
+      );
+      if (
+        normalized.adapter !== undefined
+        && (typeof normalized.adapter !== 'string' || !(ADAPTER_NAMES as readonly string[]).includes(normalized.adapter))
+      ) {
+        issues.push({ path: 'adapter', code: INVALID_EXPERIMENT, message: `adapter must be one of: ${ADAPTER_NAMES.join(', ')}.` });
       }
-      if (normalized.iterations !== undefined && typeof normalized.iterations !== 'number') {
-        issues.push({ path: 'iterations', code: INVALID_EXPERIMENT, message: 'iterations must be a number.' });
+      if (
+        normalized.iterations !== undefined
+        && (typeof normalized.iterations !== 'number' || !Number.isSafeInteger(normalized.iterations) || normalized.iterations < 1)
+      ) {
+        issues.push({ path: 'iterations', code: INVALID_EXPERIMENT, message: 'iterations must be a positive integer.' });
       }
-      if (normalized.max_wall_clock_ms !== undefined && typeof normalized.max_wall_clock_ms !== 'number') {
-        issues.push({ path: 'max_wall_clock_ms', code: INVALID_EXPERIMENT, message: 'max_wall_clock_ms must be a number.' });
+      if (
+        normalized.max_wall_clock_ms !== undefined
+        && (typeof normalized.max_wall_clock_ms !== 'number' || !Number.isSafeInteger(normalized.max_wall_clock_ms) || normalized.max_wall_clock_ms < 1)
+      ) {
+        issues.push({ path: 'max_wall_clock_ms', code: INVALID_EXPERIMENT, message: 'max_wall_clock_ms must be a positive integer.' });
       }
       for (const key of ['allow_unisolated_agent', 'allow_readable_holdout']) {
         if (normalized[key] !== undefined && typeof normalized[key] !== 'boolean') {
@@ -211,6 +227,14 @@ function documentIssues(kind: ConfigDocumentKind, normalized: Record<string, unk
       return issues;
     })();
   }
+}
+
+function fieldAffectedBy(field: string, bad: string): boolean {
+  return field === bad
+    || field.startsWith(`${bad}.`)
+    || field.startsWith(`${bad}[`)
+    || bad.startsWith(`${field}.`)
+    || bad.startsWith(`${field}[`);
 }
 
 /**
@@ -233,8 +257,8 @@ export function validateDocument(kind: ConfigDocumentKind, value: unknown, file:
   }
   rejected.push(...documentIssues(kind, shape.normalized));
 
-  const rejectedPaths = rejected.map((issue) => issue.path);
-  const accepted = shape.present.filter((path) => !rejectedPaths.some((bad) => path === bad || path.startsWith(`${bad}.`)));
+  const badPaths = [...rejected.map((issue) => issue.path), ...shape.missing];
+  const accepted = shape.present.filter((field) => !badPaths.some((bad) => fieldAffectedBy(field, bad)));
 
   return {
     document: kind,

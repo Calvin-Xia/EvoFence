@@ -5,10 +5,12 @@
  */
 import { sha256, stableStringify } from '../fs.js';
 import { loadPrivateHoldout } from '../contract.js';
+import { evaluateContractGate } from '../gate/index.js';
 // The drift digests must be computed from the exact same validated documents the run path starts
 // with, so this uses the v2 loaders too (R1 fix F1); a mixed pair would report policy drift on
 // every iteration for a file nobody changed.
 import { loadRequiredConfigDocumentSync, loadRequiredContractDocumentSync } from '../config/index.js';
+import type { ContractGateJudgement } from '../gate/index.js';
 import type { AdapterEventPayload, AdapterPhase, AdapterName, PolicyHashes } from '../../types/index.js';
 import type { AdapterResultLike } from './types.js';
 
@@ -48,6 +50,25 @@ export async function currentPolicyHashes(root: string): Promise<PolicyHashes> {
     holdout: sha256(stableStringify(holdout)),
     config: sha256(stableStringify(config)),
   };
+}
+
+/** Verify policy hashes through the contract gate; mid-run deletion/corruption triggers drift. */
+export async function verifyPolicyHashes(
+  ctx: { root: string; initialHashes: PolicyHashes },
+  phase: 'PROPOSAL' | 'RUN' | 'EVALUATION',
+): Promise<ContractGateJudgement> {
+  try {
+    const current = await currentPolicyHashes(ctx.root);
+    return evaluateContractGate({ initial: ctx.initialHashes, current }, phase);
+  } catch {
+    return {
+      passed: false,
+      reason: `POLICY_CHANGED_DURING_${phase}`,
+      missing: [],
+      drifted: true,
+      changed: null,
+    };
+  }
 }
 
 /**

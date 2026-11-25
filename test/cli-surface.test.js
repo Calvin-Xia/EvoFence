@@ -135,6 +135,8 @@ async function buildLedgerFixture() {
 
   const init = spawnCli(['init'], root);
   assert.equal(init.status, 0, init.stderr);
+  const configFile = path.join(root, '.evofence', 'config.yaml');
+  await writeFile(configFile, (await readFile(configFile, 'utf8')).replace('command: codex', 'command: node'), 'utf8');
   await writeFile(path.join(root, '.evofence', 'contract.yaml'), PASSING_CONTRACT, 'utf8');
 
   const recordedDiffHash = await diffHash(root, parentSha, sha, { env: { GIT_ATTR_SOURCE: sha } });
@@ -204,6 +206,8 @@ async function buildAgentlessFixture() {
   const { directory, root } = await makeRepo('agentless');
   const init = spawnCli(['init'], root);
   assert.equal(init.status, 0, init.stderr);
+  const configFile = path.join(root, '.evofence', 'config.yaml');
+  await writeFile(configFile, (await readFile(configFile, 'utf8')).replace('command: codex', 'command: node'), 'utf8');
   await writeFile(path.join(root, '.evofence', 'contract.yaml'), FAILING_BASELINE_CONTRACT, 'utf8');
   await writeFile(path.join(root, SMOKE.goalFile), 'Raise the quality score.\n', 'utf8');
   await writeFile(path.join(root, SMOKE.experimentFile), `goal_file: ${SMOKE.goalFile}\niterations: 1\n`, 'utf8');

@@ -4,7 +4,7 @@
  * Extracted verbatim from `src/lib/adapter.js`. The sidecar is fail-open telemetry: no gate
  * reads it, and every error path degrades to `unavailablePiToolStrategy(phase)`.
  */
-import { lstat, readFile, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { summarizePiToolStrategyTelemetry, unavailablePiToolStrategy } from '../pi-tool-strategy.js';
@@ -18,8 +18,11 @@ export interface PiToolStrategyLog {
 
 export async function createPiToolStrategyLog(cwd: string, phase: string): Promise<PiToolStrategyLog> {
   const stage: 'proposal' | 'implementation' = phase === 'proposal' ? 'proposal' : 'implementation';
-  const logPath = path.join(cwd, '.evofence-out', 'pi-tool-strategy-' + stage + '-' + randomUUID() + '.ndjson');
+  const outDir = path.join(cwd, '.evofence-out');
+  const logPath = path.join(outDir, 'pi-tool-strategy-' + stage + '-' + randomUUID() + '.ndjson');
   try {
+    await mkdir(outDir, { recursive: true });
+    if ((await lstat(outDir)).isSymbolicLink()) return { stage, logPath: null };
     await writeFile(logPath, '', { flag: 'wx', mode: 0o600 });
     return { stage, logPath };
   } catch {

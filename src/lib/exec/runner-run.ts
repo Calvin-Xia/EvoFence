@@ -18,7 +18,7 @@ import { removeCandidate } from './runner-candidate.js';
 import { prepareRun } from './runner-preflight.js';
 import { runBaseline } from './runner-baseline.js';
 import { runIteration } from './runner-iteration.js';
-import { runCostFields } from './runner-budgeted.js';
+import { evaluateRunBudget, runCostFields } from './runner-budgeted.js';
 import { cleanupEmptyWorktreeTempParent } from './worktree-temp.js';
 import { usdFromMicros } from './budget.js';
 import type { RunEvolutionOptions, RunOutcome } from '../../types/index.js';
@@ -30,7 +30,7 @@ export async function runEvolution(options: RunEvolutionOptions): Promise<RunOut
     if (await runBaseline(ctx)) return outcome;
 
     for (let iteration = 1; iteration <= ctx.limitIterations; iteration += 1) {
-      if (Date.now() >= ctx.deadlineAt) {
+      if (Date.now() >= ctx.deadlineAt || evaluateRunBudget(ctx).reason === 'WALL_CLOCK_EXHAUSTED') {
         outcome.status = 'RESOURCE_EXHAUSTED';
         outcome.failure = { reason: 'max_wall_clock_ms' };
         break;

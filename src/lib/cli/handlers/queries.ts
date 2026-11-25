@@ -5,23 +5,25 @@
  * explicit `--json` (ADR-0003). No domain decision is made here: the events are read from the
  * ledger and printed, and `collectEvidence` is called for the evidence re-run.
  */
+import { stat } from 'node:fs/promises';
 import path from 'node:path';
 import { loadContract, loadPrivateHoldout } from '../../contract.js';
 import { collectEvidence } from '../../evidence.js';
 import { EvoFenceError } from '../../errors.js';
 import { repositoryRoot } from '../../git.js';
-import { Ledger, ledgerPath } from '../../ledger.js';
-import { jsonDocument, progressReporter } from '../output.js';
+import { ledgerPath } from '../../ledger.js';
+import { jsonDocument } from '../output.js';
 import { payloadObject } from '../../report/ledger-view.js';
-import type { EvidencePhase } from '../../../types/index.js';
-import { positional, type CommandContext } from './context.js';
+import { openReadOnlyLedger, positional, type CommandContext } from './context.js';
 
 /** Print the `proposal.created` payload for a proposal id. */
 export async function commandProposalInspect(context: CommandContext): Promise<number> {
   const proposalId = positional(context, 0);
   const root = await repositoryRoot(context.cwd);
-  const ledger = new Ledger(ledgerPath(root));
+  const ledger = openReadOnlyLedger(ledgerPath(root));
   try {
+    const integrity = ledger.verifyIntegrity();
+    if (!integrity.valid) throw new EvoFenceError('LEDGER_CORRUPT', `SQLite ledger integrity verification failed at event ${integrity.sequence}.`);
     const event = ledger.events().find((item) => (
       item.event_type === 'proposal.created' && payloadObject(item.payload)?.proposal_id === proposalId
     ));
@@ -35,8 +37,22 @@ export async function commandProposalInspect(context: CommandContext): Promise<n
 
 /** Re-run the contract's evidence commands against a candidate directory. */
 export async function commandEvidenceRun(context: CommandContext): Promise<number> {
-  const root = await repositoryRoot(context.cwd);
   const candidate = path.resolve(context.cwd, positional(context, 0) as string);
+  let info;
+  try {
+    info = await stat(candidate);
+  } catch {
+    throw new EvoFenceError('MISSING_FILE', `Candidate directory not found: ${candidate}`);
+  }
+  if (!info.isDirectory()) {
+    throw new EvoFenceError('USAGE', `Candidate path is not a directory: ${candidate}`);
+  }
+  let root: string;
+  try {
+    root = await repositoryRoot(context.cwd);
+  } catch {
+    root = await repositoryRoot(candidate);
+  }
   const contract = await loadContract(root);
   if (!contract.hard_invariants.length && !contract.evidence.public_commands.length) {
     throw new EvoFenceError('NO_EVIDENCE_CONFIGURED', 'Add at least one hard invariant or public evidence command to .evofence/contract.yaml before running evidence.');
@@ -49,8 +65,7 @@ export async function commandEvidenceRun(context: CommandContext): Promise<numbe
     holdout,
     runId: `manual-${Date.now()}`,
     iteration: 0,
-    phase: 'manual' as EvidencePhase,
-    onProgress: context.json ? undefined : progressReporter(context.stdout),
+    phase: 'manual',
   });
   context.stdout(jsonDocument(evidence));
   return evidence.all_public_passed && evidence.all_private_within_tolerance ? 0 : 1;
@@ -60,8 +75,10 @@ export async function commandEvidenceRun(context: CommandContext): Promise<numbe
 export async function commandGate(context: CommandContext): Promise<number> {
   const proposalId = positional(context, 0);
   const root = await repositoryRoot(context.cwd);
-  const ledger = new Ledger(ledgerPath(root));
+  const ledger = openReadOnlyLedger(ledgerPath(root));
   try {
+    const integrity = ledger.verifyIntegrity();
+    if (!integrity.valid) throw new EvoFenceError('LEDGER_CORRUPT', `SQLite ledger integrity verification failed at event ${integrity.sequence}.`);
     const events = ledger.events();
     const proposal = events.find((item) => (
       item.event_type === 'proposal.created' && payloadObject(item.payload)?.proposal_id === proposalId

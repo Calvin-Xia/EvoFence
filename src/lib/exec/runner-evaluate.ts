@@ -12,19 +12,57 @@ import { sha256, stableStringify } from '../fs.js';
 import path from 'node:path';
 import { collectEvidence } from '../evidence.js';
 import { assessRisk } from '../policy.js';
+import { decisionForCandidateCheck, evaluateEvidenceGate, verdictForEvidence } from '../gate/index.js';
 import { changedPaths, changedPathsBetween, commitCandidate, diffHash, pinGeneration } from '../git.js';
 import { checkFinalCandidate, checkTaskFile } from './runner-candidate.js';
-import { currentPolicyHashes, helperPath } from './runner-events.js';
+import { helperPath, verifyPolicyHashes } from './runner-events.js';
+import { evaluateRunBudget } from './runner-budgeted.js';
 import { publicFailurePacket } from './runner-task.js';
 import { removeCandidate } from './runner-candidate.js';
 import type { CandidateStage, RunContext } from './runner-context.js';
+import type { CandidateCheckCode, EvidenceBundle } from '../../types/index.js';
+
+function syntheticBaselineBundle(ctx: RunContext, baselineScore: number | null): EvidenceBundle {
+  return {
+    schema_version: 1,
+    run_id: ctx.runId,
+    iteration: 0,
+    phase: 'baseline',
+    candidate_sha: null,
+    started_at: new Date(ctx.runStartedAt).toISOString(),
+    duration_ms: 0,
+    public: [],
+    private: { total: 0, passed: 0, failed: 0, cases: [] },
+    objective: baselineScore === null
+      ? null
+      : {
+          command_sha256: '',
+          passed: true,
+          result: 'PASS',
+          exit_code: 0,
+          duration_ms: 0,
+          stdout_sha256: '',
+          stderr_sha256: '',
+          stdout_bytes: 0,
+          stderr_bytes: 0,
+          hidden: false,
+          score: baselineScore,
+          configured: true,
+          valid_score: true,
+        },
+    all_public_passed: true,
+    all_private_within_tolerance: true,
+  };
+}
 
 export async function evaluateCandidate(ctx: RunContext, stage: CandidateStage): Promise<boolean> {
   const { state, outcome } = ctx;
   const { iteration, parentSha, iterationId, proposal, proposalDigest, claims } = stage;
   const worktree = state.worktree as string;
-  const countsReached = () => state.failureCount >= ctx.contract.budgets.max_failed_candidates
-    || state.noImprovementCount >= ctx.contract.budgets.max_consecutive_no_improvement;
+  const countsReached = () => {
+    const budget = evaluateRunBudget(ctx);
+    return budget.reason === 'MAX_FAILED_CANDIDATES' || budget.reason === 'MAX_CONSECUTIVE_NO_IMPROVEMENT';
+  };
   const cleanup = async () => {
     await removeCandidate(ctx.root, worktree, ctx.runTempRoot);
     state.worktree = null;
@@ -33,7 +71,7 @@ export async function evaluateCandidate(ctx: RunContext, stage: CandidateStage):
   let actualPaths = (await changedPaths(worktree, parentSha)).filter((filename) => !helperPath(filename));
   const diffCheck = checkTaskFile(ctx.contract, actualPaths, proposal, claims);
   if (!diffCheck.accepted) {
-    const decision = diffCheck.code === 'CAPABILITY_VIOLATION' ? 'ESCALATE' : diffCheck.code === 'POLICY_VIOLATION' ? 'QUARANTINE' : 'REJECT';
+    const decision = decisionForCandidateCheck((diffCheck.code ?? 'NO_CHANGE') as CandidateCheckCode);
     const failure: any = { ...diffCheck };
     ctx.ledger.append('gate.decision', ctx.runId, { iteration, decision, failure });
     outcome.iterations.push({ iteration, decision, failure });
@@ -55,9 +93,7 @@ export async function evaluateCandidate(ctx: RunContext, stage: CandidateStage):
   const candidateDiffAfterEvidence = await diffHash(worktree, parentSha);
   const finalFileCheck = checkFinalCandidate(ctx.contract, actualPaths, proposal, claims, candidateDiffBeforeEvidence, candidateDiffAfterEvidence);
   if (!finalFileCheck.accepted) {
-    const decision = finalFileCheck.code === 'CAPABILITY_VIOLATION' ? 'ESCALATE'
-      : finalFileCheck.code === 'POLICY_VIOLATION' || finalFileCheck.code === 'EVIDENCE_MODIFIED_CANDIDATE' ? 'QUARANTINE'
-        : 'REJECT';
+    const decision = decisionForCandidateCheck((finalFileCheck.code ?? 'NO_CHANGE') as CandidateCheckCode);
     const failure: any = { ...finalFileCheck };
     ctx.ledger.append('gate.decision', ctx.runId, { iteration, decision, failure, base_sha: parentSha });
     outcome.iterations.push({ iteration, decision, failure });
@@ -71,34 +107,28 @@ export async function evaluateCandidate(ctx: RunContext, stage: CandidateStage):
   }
 
   const risk: any = assessRisk(actualPaths, proposal, ctx.contract);
-  const candidateScore = candidateEvidence.objective?.score as number | undefined;
-  const improvement = Number.isFinite(candidateScore)
-    ? (ctx.contract.objective.direction === 'maximize' ? (candidateScore as number) - (state.baselineScore as number) : (state.baselineScore as number) - (candidateScore as number))
+  const baselineBundle = state.baselineEvidence ?? syntheticBaselineBundle(ctx, state.baselineScore);
+  const evidenceJudgement = evaluateEvidenceGate({
+    baseline: baselineBundle,
+    candidate: candidateEvidence as EvidenceBundle,
+    tolerance: ctx.contract.acceptance.hidden_regression_tolerance,
+    direction: ctx.contract.objective.direction,
+    min_delta: ctx.contract.objective.min_delta,
+    require_objective_improvement: ctx.contract.acceptance.require_objective_improvement,
+  });
+  const verdict = verdictForEvidence(
+    evidenceJudgement,
+    risk,
+    ctx.contract.acceptance.require_objective_improvement,
+  );
+  const candidateScore = typeof candidateEvidence.objective?.score === 'number' && Number.isFinite(candidateEvidence.objective.score)
+    ? candidateEvidence.objective.score as number
     : null;
-  const evidenceOk = candidateEvidence.all_public_passed
-    && candidateEvidence.all_private_within_tolerance
-    && candidateEvidence.objective?.valid_score
-    && improvement !== null
-    && improvement >= ctx.contract.objective.min_delta;
-  const gateResult: any = !candidateEvidence.all_public_passed
-    ? { decision: 'REJECT', reason: 'PUBLIC_TEST_FAILURE' }
-    : !candidateEvidence.all_private_within_tolerance
-      ? { decision: 'REJECT', reason: 'HIDDEN_REGRESSION', private_regressions: true }
-      : !candidateEvidence.objective?.valid_score
-        ? { decision: 'QUARANTINE', reason: 'OBJECTIVE_SCORE_INVALID' }
-        : (improvement as number) < ctx.contract.objective.min_delta
-          ? { decision: 'REJECT', reason: 'NO_PRACTICAL_IMPROVEMENT', improvement, min_delta: ctx.contract.objective.min_delta }
-          : risk.band === 'CRITICAL'
-            ? { decision: 'QUARANTINE', reason: 'CRITICAL_CHANGE_RISK', risk }
-            : risk.band === 'HIGH'
-              ? { decision: 'ESCALATE', reason: 'HIGH_CHANGE_RISK', risk }
-              : { decision: 'ACCEPT', reason: 'ALL_REQUIRED_EVIDENCE_PASSED', risk, improvement };
-
-  const policyAfterEvidence = await currentPolicyHashes(ctx.root);
-  if (stableStringify(policyAfterEvidence) !== stableStringify(ctx.initialHashes)) {
-    gateResult.decision = 'QUARANTINE';
-    gateResult.reason = 'POLICY_CHANGED_DURING_EVALUATION';
-  }
+  const policyAfterEvidence = await verifyPolicyHashes(ctx, 'EVALUATION');
+  const gateResult: any = policyAfterEvidence.drifted || !policyAfterEvidence.passed
+    ? { decision: 'QUARANTINE', reason: policyAfterEvidence.reason ?? 'POLICY_CHANGED_DURING_EVALUATION' }
+    : { ...verdict };
+  const evidenceOk = evidenceJudgement.evidence_ok;
   ctx.ledger.append('gate.decision', ctx.runId, { iteration, ...gateResult, evidence_ok: evidenceOk, base_sha: parentSha });
 
   if (gateResult.decision !== 'ACCEPT') {
@@ -147,11 +177,15 @@ export async function evaluateCandidate(ctx: RunContext, stage: CandidateStage):
 
   await pinGeneration(ctx.root, generationId, acceptedSha);
   ctx.ledger.recordGeneration({ generation_id: generationId, run_id: ctx.runId, sha: acceptedSha, parent_sha: parentSha, created_at: new Date().toISOString() });
+  const improvement = typeof gateResult.improvement === 'number' && Number.isFinite(gateResult.improvement)
+    ? gateResult.improvement
+    : null;
   const record = { generation_id: generationId, sha: acceptedSha, parent_sha: parentSha, diff_sha256: finalDiffHash, objective_score: candidateScore, improvement };
   ctx.ledger.append('candidate.accepted', ctx.runId, { iteration, ...record, evidence_artifact: candidateEvidence.artifact, proposal_sha256: proposalDigest });
   state.activeGeneration = ctx.ledger.activeGeneration();
   state.activeSha = acceptedSha;
-  state.baselineScore = candidateScore as number;
+  state.baselineScore = candidateScore;
+  state.baselineEvidence = candidateEvidence as EvidenceBundle;
   state.noImprovementCount = 0;
   outcome.iterations.push({ iteration, decision: 'ACCEPT', ...record } as any);
   outcome.active_generation = state.activeGeneration;

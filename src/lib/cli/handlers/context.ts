@@ -4,6 +4,8 @@
  * DOMAIN: CLI (node `l2_cli`). Handlers own the thin adapter logic (read the flags, call the
  * domain module, render the view); the dispatcher owns routing/parsing/exit codes (DoD 5).
  */
+import { EvoFenceError } from '../../errors.js';
+import { Ledger } from '../../ledger.js';
 import type { Write } from '../output.js';
 
 export interface CommandContext {
@@ -20,6 +22,17 @@ export interface CommandContext {
 
 /** A handler returns the process exit code: `0` success, `1` any failure. */
 export type CommandHandler = (context: CommandContext) => Promise<number>;
+
+/** Open an existing SQLite ledger read-only, mapping missing/unreadable files to `LEDGER_UNAVAILABLE`. */
+export function openReadOnlyLedger(file: string): Ledger {
+  try {
+    return new Ledger(file, { readOnly: true });
+  } catch (error) {
+    if (error instanceof EvoFenceError) throw error;
+    const message = error instanceof Error ? error.message : String(error);
+    throw new EvoFenceError('LEDGER_UNAVAILABLE', `Cannot open the ledger at ${file}: ${message}`);
+  }
+}
 
 /** A value-flag option as a string, or `undefined` when absent. */
 export function stringOption(context: CommandContext, key: string): string | undefined {

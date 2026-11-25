@@ -13,20 +13,22 @@ import path from 'node:path';
 import { readJsonInside, sha256, stableStringify, writeNewFile } from '../fs.js';
 import { invariant } from './errors.js';
 import { checkClaims, checkProposal } from '../policy.js';
-import { assessCapabilities } from '../policy.js';
-import { changedPaths, createWorktree, restoreWorktreeMetadata, worktreeMetadataMatches, worktreeMetadataSnapshot } from '../git.js';
-import { currentPolicyHashes, helperPath } from './runner-events.js';
+import { evaluateCapabilityGate, evaluateIsolationGate } from '../gate/index.js';
+import { changedPaths, createWorktree, restoreWorktreeMetadata, worktreeMetadataSnapshot } from '../git.js';
+import { helperPath, verifyPolicyHashes } from './runner-events.js';
 import { publicFailurePacket, taskContents } from './runner-task.js';
 import { removeCandidate } from './runner-candidate.js';
-import { runBudgetedAdapter } from './runner-budgeted.js';
+import { evaluateRunBudget, runBudgetedAdapter } from './runner-budgeted.js';
 import { evaluateCandidate } from './runner-evaluate.js';
 import type { RunContext } from './runner-context.js';
 import type { Claims, Proposal } from '../../types/index.js';
 
 export async function runIteration(ctx: RunContext, iteration: number): Promise<boolean> {
   const { state, outcome } = ctx;
-  const countsReached = () => state.failureCount >= ctx.contract.budgets.max_failed_candidates
-    || state.noImprovementCount >= ctx.contract.budgets.max_consecutive_no_improvement;
+  const countsReached = () => {
+    const budget = evaluateRunBudget(ctx);
+    return budget.reason === 'MAX_FAILED_CANDIDATES' || budget.reason === 'MAX_CONSECUTIVE_NO_IMPROVEMENT';
+  };
   const cleanup = async () => {
     await removeCandidate(ctx.root, worktree, ctx.runTempRoot);
     state.worktree = null;
@@ -57,7 +59,15 @@ export async function runIteration(ctx: RunContext, iteration: number): Promise<
 
   ctx.onProgress({ type: 'candidate.proposal.start', iteration, adapter: ctx.adapter });
   const proposalResult = await runBudgetedAdapter(ctx, { iteration, phase: 'proposal', worktree, timeoutMs: Math.max(1, ctx.deadlineAt - Date.now()), contract: ctx.contract, allowUnisolatedAgent: ctx.allowUnisolatedAgent });
-  if (!await worktreeMetadataMatches(worktree, gitMetadata)) {
+  const proposalIso = evaluateIsolationGate({
+    expected_metadata: gitMetadata,
+    observed_metadata: await worktreeMetadataSnapshot(worktree),
+    holdout_ignored: undefined,
+    unisolated_agent_accepted: ctx.allowUnisolatedAgent,
+    readable_holdout_accepted: true,
+    adapter_requires_sandbox: false,
+  });
+  if (!proposalIso.isolated || proposalIso.metadata_restored) {
     await restoreWorktreeMetadata(worktree, gitMetadata);
     const failure = { reason: 'WORKTREE_METADATA_CHANGED' };
     ctx.ledger.append('gate.decision', ctx.runId, { iteration, decision: 'QUARANTINE', failure });
@@ -66,9 +76,9 @@ export async function runIteration(ctx: RunContext, iteration: number): Promise<
     await cleanup();
     return true;
   }
-  const policyAfterProposal = await currentPolicyHashes(ctx.root);
-  if (stableStringify(policyAfterProposal) !== stableStringify(ctx.initialHashes)) {
-    const failure = { reason: 'POLICY_CHANGED_DURING_PROPOSAL' };
+  const proposalPolicyGate = await verifyPolicyHashes(ctx, 'PROPOSAL');
+  if (proposalPolicyGate.drifted || !proposalPolicyGate.passed) {
+    const failure = { reason: proposalPolicyGate.reason ?? 'POLICY_CHANGED_DURING_PROPOSAL' };
     ctx.ledger.append('gate.decision', ctx.runId, { iteration, decision: 'QUARANTINE', failure });
     outcome.iterations.push({ iteration, decision: 'QUARANTINE', failure });
     outcome.status = 'QUARANTINE';
@@ -101,7 +111,7 @@ export async function runIteration(ctx: RunContext, iteration: number): Promise<
     return false;
   }
   ctx.ledger.append('proposal.created', ctx.runId, { proposal_id: `${ctx.runId}-i${iteration}`, iteration, base_sha: parentSha, proposal_sha256: proposalDigest, proposal, hypothesis: proposal.hypothesis, changed_surface: proposal.changed_surface, requested_capabilities: proposal.requested_capabilities });
-  const capabilityReview = assessCapabilities(proposal, ctx.contract);
+  const capabilityReview = evaluateCapabilityGate({ proposal, contract: ctx.contract });
   if (!capabilityReview.allowed) {
     ctx.ledger.append('capability.denied', ctx.runId, { iteration, requests: capabilityReview.requests });
     ctx.ledger.append('gate.decision', ctx.runId, { iteration, decision: 'ESCALATE', reason: 'CAPABILITY_DENIED' });
@@ -118,7 +128,15 @@ export async function runIteration(ctx: RunContext, iteration: number): Promise<
   ctx.ledger.append('prompt.prepared', ctx.runId, { iteration, phase: 'implementation', task_sha256: sha256(implementationTask) });
   ctx.onProgress({ type: 'candidate.implementation.start', iteration, adapter: ctx.adapter });
   const implementationResult = await runBudgetedAdapter(ctx, { iteration, phase: 'implementation', worktree, timeoutMs: Math.max(1, ctx.deadlineAt - Date.now()), contract: ctx.contract, allowUnisolatedAgent: ctx.allowUnisolatedAgent });
-  if (!await worktreeMetadataMatches(worktree, gitMetadata)) {
+  const runIso = evaluateIsolationGate({
+    expected_metadata: gitMetadata,
+    observed_metadata: await worktreeMetadataSnapshot(worktree),
+    holdout_ignored: undefined,
+    unisolated_agent_accepted: ctx.allowUnisolatedAgent,
+    readable_holdout_accepted: true,
+    adapter_requires_sandbox: false,
+  });
+  if (!runIso.isolated || runIso.metadata_restored) {
     await restoreWorktreeMetadata(worktree, gitMetadata);
     const failure = { reason: 'WORKTREE_METADATA_CHANGED' };
     ctx.ledger.append('gate.decision', ctx.runId, { iteration, decision: 'QUARANTINE', failure });
@@ -128,9 +146,9 @@ export async function runIteration(ctx: RunContext, iteration: number): Promise<
     return true;
   }
 
-  const policyNow = await currentPolicyHashes(ctx.root);
-  if (stableStringify(policyNow) !== stableStringify(ctx.initialHashes)) {
-    const failure = { reason: 'POLICY_CHANGED_DURING_RUN' };
+  const runPolicyGate = await verifyPolicyHashes(ctx, 'RUN');
+  if (runPolicyGate.drifted || !runPolicyGate.passed) {
+    const failure = { reason: runPolicyGate.reason ?? 'POLICY_CHANGED_DURING_RUN' };
     ctx.ledger.append('gate.decision', ctx.runId, { iteration, decision: 'QUARANTINE', failure });
     outcome.iterations.push({ iteration, decision: 'QUARANTINE', failure });
     outcome.status = 'QUARANTINE';

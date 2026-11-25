@@ -6,14 +6,14 @@
  */
 import { formatGenerationDiff, generationDiff } from '../../audit.js';
 import { repositoryRoot } from '../../git.js';
-import { Ledger, ledgerPath } from '../../ledger.js';
+import { ledgerPath } from '../../ledger.js';
 import { jsonDocument } from '../output.js';
-import { positional, type CommandContext } from './context.js';
+import { openReadOnlyLedger, positional, type CommandContext } from './context.js';
 
 export async function commandDiff(context: CommandContext): Promise<number> {
   const generationId = positional(context, 0) as string;
   const root = await repositoryRoot(context.cwd);
-  const ledger = new Ledger(ledgerPath(root), { readOnly: true });
+  const ledger = openReadOnlyLedger(ledgerPath(root));
   try {
     const report = await generationDiff({ root, ledger, generationId });
     if (context.json) context.stdout(jsonDocument(report));

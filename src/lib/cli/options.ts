@@ -31,6 +31,9 @@ export function parseCommandArgs(spec: CommandSpec, rest: readonly string[]): Pa
 
   for (let index = 0; index < rest.length; index += 1) {
     const arg = rest[index] as string;
+    if (arg.startsWith('-') && arg !== '-' && !arg.startsWith('--')) {
+      usageError(spec, `Unknown option ${arg}.`);
+    }
     if (!arg.startsWith('--')) {
       positionals.push(arg);
       continue;
@@ -48,7 +51,10 @@ export function parseCommandArgs(spec: CommandSpec, rest: readonly string[]): Pa
     }
 
     const value = inlineValue ?? rest[index + 1];
-    if (value === undefined || (inlineValue === null && value.startsWith('--'))) {
+    if (
+      value === undefined
+      || (inlineValue === null && (value.startsWith('--') || (value.startsWith('-') && value.length > 1 && !/^-\d/.test(value))))
+    ) {
       usageError(spec, `Option --${name} requires a value.`);
     }
     options[flag.key] = value;

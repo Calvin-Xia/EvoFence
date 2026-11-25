@@ -6,7 +6,8 @@
  * orchestrates them against one candidate and owns the isolation-side cleanup.
  */
 import path from 'node:path';
-import { checkChangedPaths, matchesGlob } from '../policy.js';
+import { matchesGlob } from '../policy.js';
+import { evaluatePolicyGate } from '../gate/index.js';
 import { assertInside, stableStringify } from '../fs.js';
 import { EvoFenceError } from './errors.js';
 import { removeWorktree } from '../git.js';
@@ -21,8 +22,8 @@ export interface FileCheckResult {
 }
 
 export function checkTaskFile(contract: EvoFenceContract, actualPaths: string[], proposal: Proposal, claims: Claims): FileCheckResult {
-  const violations = checkChangedPaths(actualPaths, contract);
-  if (violations.length) return { accepted: false, code: 'POLICY_VIOLATION', violations };
+  const policyGate = evaluatePolicyGate({ contract, changed_paths: actualPaths });
+  if (!policyGate.allowed) return { accepted: false, code: 'POLICY_VIOLATION', violations: policyGate.violations };
   if (!actualPaths.length) return { accepted: false, code: 'NO_CHANGE', message: 'The candidate did not change any project file.' };
   const undeclared = actualPaths.filter((filename) => !proposal.changed_surface.some((pattern) => matchesGlob(filename, pattern)));
   if (undeclared.length) return { accepted: false, code: 'UNDECLARED_CHANGE', paths: undeclared };

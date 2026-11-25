@@ -52,8 +52,11 @@ export async function runBaseline(ctx: RunContext): Promise<boolean> {
   await createWorktree(ctx.root, state.activeSha, worktree);
   const baselineEvidence: any = await collectEvidence({ root: worktree, artifactRoot: path.join(ctx.root, '.evofence'), contract: ctx.contract, holdout: ctx.holdout as any, runId: ctx.runId, iteration: 0, deadlineAt: ctx.deadlineAt, phase: 'baseline', onProgress: ctx.onProgress as any });
   ctx.ledger.append('evidence.baseline', ctx.runId, baselineEvidence);
-  if (!baselineEvidence.all_public_passed || !baselineEvidence.all_private_within_tolerance || !baselineEvidence.objective?.valid_score) {
-    const details = { public_passed: baselineEvidence.all_public_passed, private_regressions: baselineEvidence.all_private_within_tolerance ? 0 : 'failed', objective_valid: baselineEvidence.objective?.valid_score ?? false };
+  state.baselineEvidence = baselineEvidence;
+  const hasObjectiveCommand = ctx.contract.objective.command.trim().length > 0;
+  const objectiveRequired = ctx.contract.acceptance.require_objective_improvement === true || hasObjectiveCommand;
+  if (!baselineEvidence.all_public_passed || !baselineEvidence.all_private_within_tolerance || (objectiveRequired && !baselineEvidence.objective?.valid_score)) {
+    const details = { public_passed: baselineEvidence.all_public_passed, private_regressions: baselineEvidence.all_private_within_tolerance ? 0 : 'failed', objective_valid: objectiveRequired ? (baselineEvidence.objective?.valid_score ?? false) : true };
     const decision = 'QUARANTINE';
     ctx.ledger.append('gate.decision', ctx.runId, { decision, reason: 'BASELINE_UNHEALTHY', details });
     outcome.status = 'BASELINE_UNHEALTHY';
@@ -63,15 +66,19 @@ export async function runBaseline(ctx: RunContext): Promise<boolean> {
     ctx.ledger.append('run.finished', ctx.runId, { status: outcome.status, decision, duration_ms: outcome.duration_ms, ...runCostFields(ctx) });
     return true;
   }
-  state.baselineScore = baselineEvidence.objective.objective?.score ?? baselineEvidence.objective.score;
-  if (!Number.isFinite(state.baselineScore)) {
-    outcome.status = 'BASELINE_UNHEALTHY';
-    outcome.decision = 'QUARANTINE';
-    outcome.failure = { reason: 'BASELINE_OBJECTIVE_INVALID' };
-    ctx.ledger.append('gate.decision', ctx.runId, { decision: 'QUARANTINE', reason: 'BASELINE_OBJECTIVE_INVALID' });
-    outcome.duration_ms = Date.now() - ctx.runStartedAt;
-    ctx.ledger.append('run.finished', ctx.runId, { status: outcome.status, decision: 'QUARANTINE', duration_ms: outcome.duration_ms, ...runCostFields(ctx) });
-    return true;
+  if (objectiveRequired) {
+    state.baselineScore = baselineEvidence.objective?.objective?.score ?? baselineEvidence.objective?.score ?? null;
+    if (!Number.isFinite(state.baselineScore)) {
+      outcome.status = 'BASELINE_UNHEALTHY';
+      outcome.decision = 'QUARANTINE';
+      outcome.failure = { reason: 'BASELINE_OBJECTIVE_INVALID' };
+      ctx.ledger.append('gate.decision', ctx.runId, { decision: 'QUARANTINE', reason: 'BASELINE_OBJECTIVE_INVALID' });
+      outcome.duration_ms = Date.now() - ctx.runStartedAt;
+      ctx.ledger.append('run.finished', ctx.runId, { status: outcome.status, decision: 'QUARANTINE', duration_ms: outcome.duration_ms, ...runCostFields(ctx) });
+      return true;
+    }
+  } else {
+    state.baselineScore = null;
   }
   await removeCandidate(ctx.root, worktree, ctx.runTempRoot);
   state.worktree = null;

@@ -32,7 +32,12 @@ export async function commandRun(context: CommandContext): Promise<number> {
   if (context.json) context.stdout(jsonDocument(result));
   else {
     context.stdout(`Run ${result.run_id} finished: ${result.status}.\n`);
-    if (result.active_generation) context.stdout(`Active generation: ${result.active_generation.generation_id} (${result.active_generation.sha.slice(0, 12)}).\n`);
+    if (result.active_generation) {
+      context.stdout(`Active generation: ${result.active_generation.generation_id} (${result.active_generation.sha.slice(0, 12)}).\n`);
+      if (result.status === 'ACCEPTED') {
+        context.stdout(`The primary working tree was not changed. Review with "evofence diff ${result.active_generation.generation_id}" or apply with "git merge --ff-only ${result.active_generation.sha}".\n`);
+      }
+    }
     if (result.failure) context.stdout(`Reason: ${JSON.stringify(result.failure)}\n`);
   }
   return ['ACCEPTED', 'PLATEAU'].includes(result.status) ? 0 : 1;

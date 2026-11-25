@@ -29,10 +29,11 @@ import type {
   LedgerVerification,
   RecentRunSummary,
 } from '../types/ledger.js';
-import { ZERO_HASH } from '../types/ledger.js';
+import { ACTIVE_GENERATION_STATE_KEY, ZERO_HASH } from '../types/ledger.js';
 import { EvoFenceError } from './errors.js';
 import { stableStringify } from './fs.js';
 import { eventHash, verifyChain } from './ledger/chain.js';
+import { verifyProjectionConsistency } from './ledger/integrity.js';
 import type { SqliteDatabase, SqliteStatement } from './ledger/driver-types.js';
 import { openDatabase } from './ledger/driver.js';
 import {
@@ -47,6 +48,7 @@ import {
 import {
   LEDGER_SCHEMA_VERSION,
   LEDGER_SCHEMA_VERSION_KEY,
+  LEDGER_TABLE_NAMES,
   assertCompatibleSchema,
   configureWritePragmas,
   createSchema,
@@ -62,6 +64,17 @@ export { verifyBundle } from './ledger/bundle.js';
 interface LatestEventRow {
   seq: number;
   event_hash: Hash256Hex;
+}
+
+interface StateValueRow {
+  value: string;
+}
+
+/** Options accepted by {@link Ledger}. */
+export interface LedgerOptions {
+  readOnly?: boolean;
+  /** Internal option used by `status` to classify empty/foreign DBs as uninitialized. */
+  allowSchemaless?: boolean;
 }
 
 /** What `recordGeneration()` needs; it fills `created_at` when the caller omits it. */
@@ -83,7 +96,7 @@ export class Ledger {
   recordGenerationTx!: (generation: GenerationRecord) => void;
   rollbackTx!: (generationId: string) => GenerationRecord;
 
-  constructor(filename: string, { readOnly = false }: { readOnly?: boolean } = {}) {
+  constructor(filename: string, { readOnly = false, allowSchemaless = false }: LedgerOptions = {}) {
     this.filename = path.resolve(filename);
     this.readOnly = readOnly;
     this.db = openDatabase(this.filename, readOnly
@@ -94,13 +107,30 @@ export class Ledger {
     // must release the native handle: a refused ledger must not leave a connection, a `-wal` or
     // a `-shm` file behind for a caller that catches the error and keeps running.
     try {
-      const probe = probeSchema(this.db);
+      let probe;
+      try {
+        probe = probeSchema(this.db);
+      } catch (error) {
+        if (readOnly && !allowSchemaless) {
+          throw new EvoFenceError(
+            'LEDGER_UNAVAILABLE',
+            `Cannot read ledger ${this.filename}: ${(error as Error).message}`,
+          );
+        }
+        throw error;
+      }
       assertCompatibleSchema(probe, this.filename);
-      if (readOnly) return;
+      if (readOnly) {
+        if (!allowSchemaless && listTables(this.db).length < LEDGER_TABLE_NAMES.length) {
+          throw new EvoFenceError(
+            'LEDGER_UNAVAILABLE',
+            `Ledger ${this.filename} does not contain a complete EvoFence schema.`,
+          );
+        }
+        return;
+      }
 
-      this.db.pragma('foreign_keys = ON');
-      this.db.pragma('journal_mode = WAL');
-      this.db.pragma('synchronous = FULL');
+      configureWritePragmas(this.db);
       createSchema(this.db);
       markSchemaVersion(this.db, probe);
 
@@ -169,23 +199,37 @@ export class Ledger {
     return this.rollbackTx(generationId);
   }
 
+  #assertSchemaReady(): void {
+    if (this.readOnly && listTables(this.db).length < LEDGER_TABLE_NAMES.length) {
+      throw new EvoFenceError(
+        'LEDGER_UNAVAILABLE',
+        `Ledger ${this.filename} does not contain a complete EvoFence schema.`,
+      );
+    }
+  }
+
   activeGeneration(): GenerationRecord | null {
+    this.#assertSchemaReady();
     return findActiveGeneration(this.db);
   }
 
   generation(generationId: string): GenerationRecord | null {
+    this.#assertSchemaReady();
     return findGeneration(this.db, generationId);
   }
 
   generations(): GenerationRecord[] {
+    this.#assertSchemaReady();
     return listGenerations(this.db);
   }
 
   events(runId: string | null = null): LedgerEvent[] {
+    this.#assertSchemaReady();
     return listEvents(this.db, runId);
   }
 
   recentRuns(limit = 10): RecentRunSummary[] {
+    this.#assertSchemaReady();
     return summarizeRuns(this.db, limit);
   }
 
@@ -194,13 +238,30 @@ export class Ledger {
   }
 
   verify(): LedgerVerification {
+    this.#assertSchemaReady();
     return verifyChain(listEventRecords(this.db));
+  }
+
+  /**
+   * Full integrity verification: event hash chain + valid JSON payloads + `generations`
+   * parity with `generation.accepted` + `state.active_generation` consistency.
+   */
+  verifyIntegrity(): LedgerVerification {
+    this.#assertSchemaReady();
+    return this.db.transaction(() => {
+      const records = listEventRecords(this.db);
+      const chain = verifyChain(records);
+      if (!chain.valid) return chain;
+      const activeRow = this.db.prepare<StateValueRow>('SELECT value FROM state WHERE key = ?').get(ACTIVE_GENERATION_STATE_KEY);
+      return verifyProjectionConsistency(records, listGenerations(this.db), activeRow?.value ?? null);
+    })();
   }
 
   // One read transaction so verification and the summaries observe the same ledger
   // state even while an evolution run appends events from another process. Event
   // payloads are not parsed when the chain is invalid.
   readSnapshot(): LedgerSnapshot {
+    this.#assertSchemaReady();
     return this.db.transaction(() => {
       const integrity = this.verify();
       return {
@@ -212,6 +273,7 @@ export class Ledger {
   }
 
   export(): LedgerExport {
+    this.#assertSchemaReady();
     const integrity = this.verify();
     return buildExport(integrity, this.activeGeneration(), this.generations(), this.events());
   }

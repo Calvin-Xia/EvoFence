@@ -26,7 +26,7 @@ export interface KernelReviewOptions { readonly includePrivate: boolean }
 
 /** Public text may contain codes and ids, but never credential-shaped material. */
 export function redactReviewText(value: string): string {
-  return /secret|credential|password|api[_-]?key|token[=: _-]|bearer\s|sk-[a-z0-9]|holdout|held[-_ ]out|private[_-]|final[_-]|:\/\/[^\s/@]*:[^\s/@]*@/i.test(value)
+  return /secret|credential|password|api[_-]?key|(?:^|[^a-z0-9])(?:access|auth|bearer|oauth|refresh|session)[_-]?token(?:[^a-z0-9]|$)|(?:^|[^a-z0-9])token\s*[:=]\s*\S+|(?:^|[^a-z0-9])bearer\s+\S+|(?:^|[^a-z0-9])sk-[a-z0-9]{4,}|holdout|held[-_ ]out|private[-_ ](?:holdout|key|oracle)|:\/\/[^\s/@]*:[^\s/@]*@/i.test(value)
     ? '[redacted]' : value;
 }
 function safeValue<T>(value: T): T {

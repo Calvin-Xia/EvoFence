@@ -1,14 +1,14 @@
 /** `evofence budget` — deterministic, read-only ledger budget forecast. */
 import { EvoFenceError } from '../../errors.js';
 import { repositoryRoot } from '../../git.js';
-import { Ledger, ledgerPath } from '../../ledger.js';
+import { ledgerPath } from '../../ledger.js';
 import { buildBudgetForecast, formatBudgetForecast } from '../../report.js';
 import { jsonDocument } from '../output.js';
-import type { CommandContext } from './context.js';
+import { openReadOnlyLedger, type CommandContext } from './context.js';
 
 export async function commandBudget(context: CommandContext): Promise<number> {
   const root = await repositoryRoot(context.cwd);
-  const ledger = new Ledger(ledgerPath(root), { readOnly: true });
+  const ledger = openReadOnlyLedger(ledgerPath(root));
   try {
     let snapshot;
     try {

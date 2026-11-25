@@ -12,6 +12,7 @@ import type {
   Claims,
   EvoFenceConfig,
   EvoFenceContract,
+  EvidenceBundle,
   GenerationRecord,
   JsonValue,
   PolicyHashes,
@@ -30,6 +31,8 @@ export interface RunState {
   activeGeneration: GenerationRecord | null;
   /** Objective score of the last accepted generation; `null` until the baseline ran. */
   baselineScore: number | null;
+  /** Evidence bundle of the active baseline / last accepted generation. */
+  baselineEvidence: EvidenceBundle | null;
   observedTokens: number;
   observedCostMicros: number;
   costTotalUnknown: boolean;

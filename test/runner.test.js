@@ -29,8 +29,8 @@ test('one evolution is evaluated, committed, pinned, and can be rolled back', as
   await mkdir(root, { recursive: true });
   try {
     await writeFile(path.join(root, 'feature.txt'), '0\n');
-    await writeFile(path.join(root, 'score.js'), "import { readFileSync } from 'node:fs'; process.stdout.write(`${Number(readFileSync('feature.txt', 'utf8'))}\\n`);\n");
-    await writeFile(path.join(root, 'check.js'), "import { readFileSync } from 'node:fs'; if (!Number.isFinite(Number(readFileSync('feature.txt', 'utf8')))) process.exit(1);\n");
+    await writeFile(path.join(root, 'score.mjs'), "import { readFileSync } from 'node:fs'; process.stdout.write(`${Number(readFileSync('feature.txt', 'utf8'))}\\n`);\n");
+    await writeFile(path.join(root, 'check.mjs'), "import { readFileSync } from 'node:fs'; if (!Number.isFinite(Number(readFileSync('feature.txt', 'utf8')))) process.exit(1);\n");
     let result = await runProcess('git', ['init', '--quiet', '--initial-branch=main'], { cwd: root, timeoutMs: 10000 });
     assert.equal(result.code, 0, result.stderr);
     for (const [key, value] of [['user.name', 'Fixture'], ['user.email', 'fixture@example.invalid']]) {
@@ -44,8 +44,8 @@ test('one evolution is evaluated, committed, pinned, and can be rolled back', as
     const adapterConfig = await readFile(path.join(root, '.evofence', 'config.yaml'), 'utf8');
     assert.match(adapterConfig, /claude:\s+command: claude/);
     const contract = [
-      'contract_version: 1', 'objective:', '  name: score', '  command: "node score.js"', '  direction: maximize', '  min_delta: 0.1',
-      'hard_invariants:', '  - id: score-file-valid', '    command: "node check.js"', 'allowed_evolution_surface:', '  - "**/*"',
+      'contract_version: 1', 'objective:', '  name: score', '  command: "node score.mjs"', '  direction: maximize', '  min_delta: 0.1',
+      'hard_invariants:', '  - id: score-file-valid', '    command: "node check.mjs"', 'allowed_evolution_surface:', '  - "**/*"',
       'protected_paths:', '  - ".evofence/**"', '  - "tests/**"', '  - "**/*.test.*"', '  - "package.json"', 'capabilities:',
       '  authority_ceiling: A2', '  network: deny', '  dependency_install: deny', '  credentials: deny', '  external_api: deny',
       '  shell:', '    mode: evidence_commands_only', 'evidence:', '  public_commands: []', '  per_command_timeout_ms: 5000',

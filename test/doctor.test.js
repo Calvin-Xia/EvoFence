@@ -22,7 +22,14 @@ async function makeRepo() {
   const root = path.join(directory, 'repo');
   await mkdir(root, { recursive: true });
   runGit(root, ['init', '--quiet', '--initial-branch=main']);
+  runGit(root, ['config', 'user.name', 'EvoFence Doctor']);
+  runGit(root, ['config', 'user.email', 'doctor@example.invalid']);
+  runGit(root, ['config', 'commit.gpgsign', 'false']);
+  runGit(root, ['commit', '--quiet', '--allow-empty', '-m', 'baseline']);
   await initializeRepository(root);
+  const configFile = path.join(root, '.evofence', 'config.yaml');
+  const config = await readFile(configFile, 'utf8');
+  await writeFile(configFile, config.replace('command: codex', 'command: node'));
   const contractFile = path.join(root, '.evofence', 'contract.yaml');
   const contract = await readFile(contractFile, 'utf8');
   await writeFile(contractFile, contract

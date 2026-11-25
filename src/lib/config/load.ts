@@ -59,6 +59,19 @@ export function parsePolicyYaml(text: string, file: string): unknown {
  * `UNSAFE_POLICY_FILE` / `PATH_ESCAPE` when it is a symlink or escapes the root.
  */
 export function readPolicyDocumentSync(root: string, relative: string): unknown | null {
+  let current = root;
+  for (const segment of relative.split(/[\\/]+/).slice(0, -1)) {
+    if (!segment || segment === '.') continue;
+    current = path.join(current, segment);
+    let dirInfo;
+    try {
+      dirInfo = lstatSync(current);
+    } catch (error) {
+      if (errorCode(error) === 'ENOENT') return null;
+      throw error;
+    }
+    invariant(dirInfo.isDirectory() && !dirInfo.isSymbolicLink(), 'UNSAFE_POLICY_FILE', `Policy directory must be a regular directory: ${current}`);
+  }
   const file = path.join(root, relative);
   let info;
   try {
@@ -68,7 +81,7 @@ export function readPolicyDocumentSync(root: string, relative: string): unknown 
     throw error;
   }
   invariant(info.isFile() && !info.isSymbolicLink(), 'UNSAFE_POLICY_FILE', `Policy file must be a regular file: ${file}`);
-  assertInside(realpathSync(root), realpathSync(file));
+  assertInside(realpathSync.native(root), realpathSync.native(file));
   return parsePolicyYaml(readFileSync(file, 'utf8'), file);
 }
 

@@ -89,6 +89,9 @@ export function evaluateEvidenceGate(input: EvidenceGateInput | null | undefined
   if (!isFiniteNumber(input.tolerance) || (input.tolerance as number) < 0) missing.push('tolerance');
   if (input.direction !== 'maximize' && input.direction !== 'minimize') missing.push('direction');
   if (!isFiniteNumber(input.min_delta)) missing.push('min_delta');
+  if (input.require_objective_improvement !== undefined && typeof input.require_objective_improvement !== 'boolean') {
+    missing.push('require_objective_improvement');
+  }
   if (missing.length) return failingJudgement(missing, empty);
 
   const baseline = input.baseline as unknown as EvidenceBundle;
@@ -96,6 +99,7 @@ export function evaluateEvidenceGate(input: EvidenceGateInput | null | undefined
   const tolerance = input.tolerance as number;
   const minDelta = input.min_delta as number;
   const direction = input.direction as ObjectiveDirection;
+  const requireObjective = input.require_objective_improvement !== false;
 
   const allPublicPassed = recomputeAllPublicPassed(candidate);
   if (candidate.all_public_passed !== allPublicPassed) {
@@ -105,11 +109,27 @@ export function evaluateEvidenceGate(input: EvidenceGateInput | null | undefined
 
   const baselineScore = scoreOf(baseline);
   const candidateScore = scoreOf(candidate);
-  const objectiveValid = baselineScore !== null && candidateScore !== null && candidate.objective?.valid_score === true;
-  const comparison = objectiveValid && baselineScore !== null && candidateScore !== null
-    ? evaluateObjectiveComparison(baselineScore, candidateScore, direction, minDelta)
-    : null;
-  const evidenceOk = allPublicPassed && allPrivateWithinTolerance && objectiveValid && comparison !== null && comparison.meets_min_delta;
+  const objectiveAbsent = baseline.objective === null && candidate.objective === null;
+  let objectiveValid: boolean;
+  let comparison: ObjectiveComparison | null;
+  if (!requireObjective && objectiveAbsent) {
+    objectiveValid = true;
+    comparison = null;
+  } else if (!requireObjective) {
+    objectiveValid = candidate.objective?.valid_score === true && candidateScore !== null;
+    comparison = objectiveValid && baselineScore !== null && candidateScore !== null
+      ? { ...evaluateObjectiveComparison(baselineScore, candidateScore, direction, minDelta), meets_min_delta: true }
+      : null;
+  } else {
+    objectiveValid = baselineScore !== null && candidateScore !== null && candidate.objective?.valid_score === true;
+    comparison = objectiveValid && baselineScore !== null && candidateScore !== null
+      ? evaluateObjectiveComparison(baselineScore, candidateScore, direction, minDelta)
+      : null;
+  }
+  const evidenceOk = allPublicPassed
+    && allPrivateWithinTolerance
+    && objectiveValid
+    && (!requireObjective || (comparison !== null && comparison.meets_min_delta));
   const result: EvidenceGateResult = {
     all_public_passed: allPublicPassed,
     all_private_within_tolerance: allPrivateWithinTolerance,

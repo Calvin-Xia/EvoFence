@@ -69,12 +69,16 @@ function verifyProposalLink(event: LedgerEvent, accepted: LedgerEvent): void {
  * carries one, otherwise by `(run_id, iteration)` for legacy acceptances. Ambiguity throws.
  */
 export function proposalEventFor(events: LedgerEvent[], accepted: LedgerEvent): LedgerEvent | null {
+  const acceptedIteration = payloadOf(accepted).iteration;
   const digest = payloadOf(accepted).proposal_sha256;
   if (typeof digest === 'string') {
     const byDigest = events.filter((event) => event.event_type === 'proposal.created'
-      && event.run_id === accepted.run_id && event.seq < accepted.seq && payloadOf(event).proposal_sha256 === digest);
+      && event.run_id === accepted.run_id
+      && event.seq < accepted.seq
+      && payloadOf(event).proposal_sha256 === digest
+      && payloadOf(event).iteration === acceptedIteration);
     if (!byDigest.length) {
-      throw new EvoFenceError('LEDGER_CORRUPT', `candidate.accepted proposal_sha256 ${digest} matches no proposal.created event for run ${accepted.run_id}.`);
+      throw new EvoFenceError('LEDGER_CORRUPT', `candidate.accepted proposal_sha256 ${digest} matches no proposal.created event for run ${accepted.run_id} iteration ${acceptedIteration}.`);
     }
     if (byDigest.length > 1) {
       throw new EvoFenceError('LEDGER_CORRUPT', `candidate.accepted proposal_sha256 ${digest} matches ${byDigest.length} proposal.created events for run ${accepted.run_id}; the proposal link is ambiguous.`);
@@ -181,15 +185,34 @@ export function verifyGateDecision(events: LedgerEvent[], accepted: LedgerEvent 
   verifyLinkedBaseSha(passing[0], payloadOf(accepted).parent_sha, 'gate.decision', payloadOf(accepted).generation_id);
 }
 
+export function contractRequiresObjectiveScore(runStartedEvent: LedgerEvent | null): boolean {
+  const snapshot = payloadOf(runStartedEvent).contract_snapshot;
+  if (!snapshot || typeof snapshot !== 'object') return true;
+  const hasCommand = typeof snapshot.objective?.command === 'string' && snapshot.objective.command.trim().length > 0;
+  return snapshot.acceptance?.require_objective_improvement !== false || hasCommand;
+}
+
 /** The bound evidence must itself have passed its gate, and the recorded score must match it. */
-export function verifyAcceptanceEvidence(accepted: LedgerEvent | null, evidenceEvent: LedgerEvent | null, generationId: string): void {
+export function verifyAcceptanceEvidence(
+  accepted: LedgerEvent | null,
+  evidenceEvent: LedgerEvent | null,
+  generationId: string,
+  requireScore = true,
+): void {
   if (!accepted) return;
   const evidence = payloadOf(evidenceEvent).evidence ?? null;
-  if (evidence && (evidence.all_public_passed !== true || evidence.all_private_within_tolerance !== true)) {
+  if (!evidenceEvent || !evidence || typeof evidence !== 'object') {
+    throw new EvoFenceError('LEDGER_CORRUPT', `candidate.accepted for generation ${generationId} has no bound evidence.candidate record.`);
+  }
+  if (evidence.all_public_passed !== true || evidence.all_private_within_tolerance !== true) {
     throw new EvoFenceError('LEDGER_CORRUPT', `candidate.accepted for generation ${generationId} is bound to evidence that did not pass its gate (all_public_passed=${evidence.all_public_passed === true}, all_private_within_tolerance=${evidence.all_private_within_tolerance === true}).`);
   }
-  if (evidence && evidence.objective?.valid_score !== true) {
-    throw new EvoFenceError('LEDGER_CORRUPT', `candidate.accepted for generation ${generationId} is bound to evidence with objective.valid_score=${evidence.objective?.valid_score === true}; the acceptance predicate requires a valid score.`);
+  if (requireScore) {
+    if (evidence.objective?.valid_score !== true) {
+      throw new EvoFenceError('LEDGER_CORRUPT', `candidate.accepted for generation ${generationId} is bound to evidence with objective.valid_score=${evidence.objective?.valid_score === true}; the acceptance predicate requires a valid score.`);
+    }
+  } else if (evidence.objective !== null && evidence.objective !== undefined && evidence.objective.valid_score !== true) {
+    throw new EvoFenceError('LEDGER_CORRUPT', `candidate.accepted for generation ${generationId} is bound to evidence with objective.valid_score=${evidence.objective.valid_score === true}; a configured objective requires a valid score.`);
   }
   if (typeof payloadOf(accepted).objective_score === 'number') {
     const evidenceScore = evidence?.objective?.score;
@@ -200,15 +223,34 @@ export function verifyAcceptanceEvidence(accepted: LedgerEvent | null, evidenceE
 }
 
 /** The score an accepted generation improved on: the previous acceptance, or the run baseline. */
-export function improvementBaselineScore(events: LedgerEvent[], accepted: LedgerEvent): number | null {
+export function improvementBaselineScore(
+  events: LedgerEvent[],
+  accepted: LedgerEvent,
+  requireBaselineObjective = true,
+  visited = new Set<number>(),
+): number | null {
+  if (visited.has(accepted.seq)) {
+    throw new EvoFenceError('LEDGER_CORRUPT', `Acceptance ancestor chain contains a cycle at event ${accepted.seq}.`);
+  }
+  visited.add(accepted.seq);
+
   const previous = latestEvent(events, (event) => event.event_type === 'candidate.accepted'
     && event.run_id === accepted.run_id && event.seq < accepted.seq);
   if (previous) {
     if (payloadOf(previous).sha !== payloadOf(accepted).parent_sha) {
       throw new EvoFenceError('LEDGER_CORRUPT', `prior acceptance sha ${payloadOf(previous).sha ?? 'missing'} disagrees with the accepted parent ${payloadOf(accepted).parent_sha ?? 'missing'} for generation ${payloadOf(accepted).generation_id ?? 'unknown'}; the improvement baseline is from another branch.`);
     }
+    const prevGenerationId = payloadOf(previous).generation_id ?? 'unknown';
+    proposalEventFor(events, previous);
     verifyGateDecision(events, previous);
-    verifyAcceptanceEvidence(previous, evidenceEventFor(events, previous), payloadOf(previous).generation_id ?? 'unknown');
+    const prevRunStarted = runStartedEventFor(events, previous.run_id, previous.seq);
+    const prevRequireScore = contractRequiresObjectiveScore(prevRunStarted);
+    verifyAcceptanceEvidence(previous, evidenceEventFor(events, previous), prevGenerationId, prevRequireScore);
+    if (prevRunStarted) {
+      verifyImprovementEvidence(events, previous, prevRunStarted, prevGenerationId, visited, false);
+    } else {
+      improvementBaselineScore(events, previous, prevRequireScore, visited);
+    }
     const score = payloadOf(previous).objective_score;
     return typeof score === 'number' ? score : null;
   }
@@ -219,12 +261,14 @@ export function improvementBaselineScore(events: LedgerEvent[], accepted: Ledger
   }
   if (!baselines.length) return null;
   const baseline = payloadOf(baselines[0]);
+  const baselineObjectiveValid = requireBaselineObjective ? baseline.objective?.valid_score === true : true;
   const baselineGateOk = baseline.all_public_passed === true
     && baseline.all_private_within_tolerance === true
-    && baseline.objective?.valid_score === true;
+    && baselineObjectiveValid;
   if (!baselineGateOk) {
     throw new EvoFenceError('LEDGER_CORRUPT', `evidence.baseline for run ${accepted.run_id} did not pass its gate (all_public_passed=${baseline.all_public_passed === true}, all_private_within_tolerance=${baseline.all_private_within_tolerance === true}, objective.valid_score=${baseline.objective?.valid_score === true}); it cannot substantiate an improvement.`);
   }
+  if (!requireBaselineObjective) return null;
   const score = baseline.objective?.objective?.score ?? baseline.objective?.score;
   return typeof score === 'number' ? score : null;
 }
@@ -238,15 +282,25 @@ export function verifyImprovementEvidence(
   accepted: LedgerEvent | null,
   runStartedEvent: LedgerEvent | null,
   generationId: string,
+  visited = new Set<number>(),
+  enforceMinDelta = true,
 ): void {
   if (!accepted) return;
+  const requireScore = contractRequiresObjectiveScore(runStartedEvent);
   const improvement = payloadOf(accepted).improvement;
   const score = payloadOf(accepted).objective_score;
+  if (!requireScore) {
+    improvementBaselineScore(events, accepted, false, visited);
+    if ((score !== null && score !== undefined) || (improvement !== null && improvement !== undefined)) {
+      throw new EvoFenceError('LEDGER_CORRUPT', `candidate.accepted for generation ${generationId} records objective metrics without an objective command.`);
+    }
+    return;
+  }
   if (typeof improvement !== 'number' || typeof score !== 'number') {
     throw new EvoFenceError('LEDGER_CORRUPT', `candidate.accepted for generation ${generationId} lacks a numeric objective_score/improvement; the acceptance predicate requires both.`);
   }
   const direction = payloadOf(runStartedEvent).contract_snapshot?.objective?.direction;
-  const baselineScore = improvementBaselineScore(events, accepted);
+  const baselineScore = improvementBaselineScore(events, accepted, true, visited);
   if (baselineScore === null || typeof direction !== 'string') {
     throw new EvoFenceError('LEDGER_CORRUPT', `candidate.accepted improvement ${improvement} for generation ${generationId} cannot be derived from ledger evidence.`);
   }
@@ -254,8 +308,11 @@ export function verifyImprovementEvidence(
   if (expected !== improvement) {
     throw new EvoFenceError('LEDGER_CORRUPT', `candidate.accepted improvement ${improvement} disagrees with ledger evidence (expected ${expected}) for generation ${generationId}.`);
   }
-  const minDelta = payloadOf(runStartedEvent).contract_snapshot?.objective?.min_delta;
-  if (typeof minDelta !== 'number' || !(improvement >= minDelta)) {
-    throw new EvoFenceError('LEDGER_CORRUPT', `candidate.accepted improvement ${improvement} for generation ${generationId} does not meet the contract min_delta ${minDelta === undefined ? 'missing' : minDelta}.`);
+  const requireMinDelta = enforceMinDelta && payloadOf(runStartedEvent).contract_snapshot?.acceptance?.require_objective_improvement !== false;
+  if (requireMinDelta) {
+    const minDelta = payloadOf(runStartedEvent).contract_snapshot?.objective?.min_delta;
+    if (typeof minDelta !== 'number' || !(improvement >= minDelta)) {
+      throw new EvoFenceError('LEDGER_CORRUPT', `candidate.accepted improvement ${improvement} for generation ${generationId} does not meet the contract min_delta ${minDelta === undefined ? 'missing' : minDelta}.`);
+    }
   }
 }

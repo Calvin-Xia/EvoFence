@@ -293,7 +293,7 @@ export const COMMANDS: readonly CommandSpec[] = [
     name: 'doctor',
     group: 'doctor',
     summary: 'Run preflight checks, optionally applying safe idempotent fixes.', usage: 'doctor [--adapter <name>] [--fix] [--json]',
-    positionals: [], flags: [ADAPTER_FLAG, FIX_FLAG, JSON_FLAG], json: 'flag',
+    positionals: [], flags: [ADAPTER_FLAG, FIX_FLAG, UNISOLATED_FLAG, HOLDOUT_FLAG, JSON_FLAG], json: 'flag',
     exits: exits('all checks are ok', 'usage error, or at least one check is refused'),
     smoke: inLedger(['doctor'], 0), jsonSmoke: inLedger(['doctor', '--json'], 0),
   },

@@ -16,8 +16,18 @@
 import type { GenerationRecord, LedgerEvent, LedgerVerification } from '../types/ledger.js';
 import type { GenerationDiff } from '../types/report.js';
 import { EvoFenceError } from './errors.js';
-import { assertGitVersionAtLeast, changedPathsBetween, diffHash, runGit } from './git.js';
-import { acceptedEvent, evidenceEventFor, proposalEventFor, runStartedEventFor, verifyAcceptanceEvidence, verifyGateDecision, verifyGenerationMetadata, verifyImprovementEvidence } from './audit/links.js';
+import { assertGitVersionAtLeast, changedPathsBetween, diffHash, resolveRef, runGit } from './git.js';
+import {
+  acceptedEvent,
+  contractRequiresObjectiveScore,
+  evidenceEventFor,
+  proposalEventFor,
+  runStartedEventFor,
+  verifyAcceptanceEvidence,
+  verifyGateDecision,
+  verifyGenerationMetadata,
+  verifyImprovementEvidence,
+} from './audit/links.js';
 import { auditEvidence, auditObjective, payloadOf } from './audit/payload.js';
 import { capDiff } from './audit/render.js';
 
@@ -63,15 +73,19 @@ export async function generationDiff({ root, ledger, generationId }: GenerationD
   }
   const generation = ledger.generation(generationId);
   if (!generation) throw new EvoFenceError('GENERATION_NOT_FOUND', `Generation not found: ${generationId}`);
+  const pinnedSha = await resolveRef(root, `refs/evofence/generations/${generationId}`);
+  if (pinnedSha !== null && pinnedSha !== generation.sha) {
+    throw new EvoFenceError('LEDGER_CORRUPT', `Git ref refs/evofence/generations/${generationId} points to ${pinnedSha}, disagreeing with ledger generation SHA ${generation.sha}.`);
+  }
   const events = ledger.events();
   const accepted = acceptedEvent(events, generationId);
   verifyGenerationMetadata(events, generation);
   verifyGateDecision(events, accepted);
   const proposalEvent = accepted ? proposalEventFor(events, accepted) : null;
   const evidenceEvent = accepted ? evidenceEventFor(events, accepted) : null;
-  verifyAcceptanceEvidence(accepted, evidenceEvent, generationId);
   const runStartedEvent = runStartedEventFor(events, generation.run_id, accepted?.seq)
     ?? runStartedEventFor(events, accepted?.run_id ?? null, accepted?.seq);
+  verifyAcceptanceEvidence(accepted, evidenceEvent, generationId, contractRequiresObjectiveScore(runStartedEvent));
   verifyImprovementEvidence(events, accepted, runStartedEvent, generationId);
 
   // Pin diff attributes to the generation's tree so a divergent primary checkout

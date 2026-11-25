@@ -153,8 +153,8 @@ test('removeCandidate deletes a registered candidate worktree and stays idempote
 // The same contract `test/runner.test.js` drives, kept small: two accepting iterations is enough
 // to exercise per-iteration teardown, and the default (codex) adapter needs no isolation opt-in.
 const CONTRACT = [
-  'contract_version: 1', 'objective:', '  name: score', '  command: "node score.js"', '  direction: maximize', '  min_delta: 0.1',
-  'hard_invariants:', '  - id: score-file-valid', '    command: "node check.js"', 'allowed_evolution_surface:', '  - "**/*"',
+  'contract_version: 1', 'objective:', '  name: score', '  command: "node score.mjs"', '  direction: maximize', '  min_delta: 0.1',
+  'hard_invariants:', '  - id: score-file-valid', '    command: "node check.mjs"', 'allowed_evolution_surface:', '  - "**/*"',
   'protected_paths:', '  - ".evofence/**"', '  - "tests/**"', '  - "**/*.test.*"', '  - "package.json"', 'capabilities:',
   '  authority_ceiling: A2', '  network: deny', '  dependency_install: deny', '  credentials: deny', '  external_api: deny',
   '  shell:', '    mode: evidence_commands_only', 'evidence:', '  public_commands: []', '  per_command_timeout_ms: 5000',
@@ -168,8 +168,8 @@ async function buildFixture(directory) {
   const root = path.join(directory, 'project');
   await mkdir(root, { recursive: true });
   await writeFile(path.join(root, 'feature.txt'), '0\n');
-  await writeFile(path.join(root, 'score.js'), "import { readFileSync } from 'node:fs'; process.stdout.write(`${Number(readFileSync('feature.txt', 'utf8'))}\\n`);\n");
-  await writeFile(path.join(root, 'check.js'), "import { readFileSync } from 'node:fs'; if (!Number.isFinite(Number(readFileSync('feature.txt', 'utf8')))) process.exit(1);\n");
+  await writeFile(path.join(root, 'score.mjs'), "import { readFileSync } from 'node:fs'; process.stdout.write(`${Number(readFileSync('feature.txt', 'utf8'))}\\n`);\n");
+  await writeFile(path.join(root, 'check.mjs'), "import { readFileSync } from 'node:fs'; if (!Number.isFinite(Number(readFileSync('feature.txt', 'utf8')))) process.exit(1);\n");
   await git(root, ['init', '--quiet', '--initial-branch=main']);
   await git(root, ['config', 'user.name', 'Fixture']);
   await git(root, ['config', 'user.email', 'fixture@example.invalid']);

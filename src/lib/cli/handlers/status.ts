@@ -57,7 +57,7 @@ export async function commandStatus(context: CommandContext): Promise<number> {
   } else {
     let ledger;
     try {
-      ledger = new Ledger(file, { readOnly: true });
+      ledger = new Ledger(file, { readOnly: true, allowSchemaless: true });
     } catch (error) {
       throw new EvoFenceError('LEDGER_UNAVAILABLE', `Cannot open the ledger at ${file}: ${errorMessage(error)}`);
     }
@@ -65,7 +65,10 @@ export async function commandStatus(context: CommandContext): Promise<number> {
       status = await buildStatus({ root, ledger });
     } catch (error) {
       if (isConfigurationError(error)) throw error;
-      if (!isMissingEventsSchema(error) || ledger.schemaTables().length > 0) {
+      const missingNoSchema = (isMissingEventsSchema(error)
+        || (error instanceof EvoFenceError && error.code === 'LEDGER_UNAVAILABLE'))
+        && ledger.schemaTables().length === 0;
+      if (!missingNoSchema) {
         throw new EvoFenceError('LEDGER_UNAVAILABLE', `Cannot read the ledger at ${file}: ${errorMessage(error)}`);
       }
       status = emptyStatus(root);

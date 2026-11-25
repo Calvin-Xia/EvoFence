@@ -26,6 +26,7 @@ export function taskContents({ goal, iteration, baseSha, contract, previousFailu
     network: contract.capabilities.network,
     dependency_install: contract.capabilities.dependency_install,
     credentials: contract.capabilities.credentials,
+    external_api: contract.capabilities.external_api,
   };
   return [
     '# EvoFence task',

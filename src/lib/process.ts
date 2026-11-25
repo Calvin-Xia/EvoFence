@@ -1,8 +1,12 @@
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
+import { StringDecoder } from 'node:string_decoder';
 import { EvoFenceError } from './exec/errors.js';
+import { prepareProcessLaunch, resolveExecutableOnPath } from './process-shell.js';
 import type { ProcessResult, StopReason, TrustedCommandResult } from '../types/index.js';
+
+export { resolveExecutableOnPath };
 
 const DEFAULT_MAX_OUTPUT = 1_048_576;
 const SENSITIVE_ENV_NAME = /(?:^|[_-])(?:TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|BEARER|COOKIE|SESSION)(?:$|[_-])|(?:^|[_-])(?:API|ACCESS|PRIVATE|CLIENT|SIGNING|ENCRYPTION)[_-]?KEY(?:$|[_-])|(?:ASKPASS|AUTH_SOCK|KUBECONFIG|DOCKER_CONFIG)$/i;
@@ -16,6 +20,7 @@ export interface RunProcessOptions {
   timeoutMs?: number;
   maxOutputBytes?: number;
   env?: EnvironmentValues;
+  passEnv?: readonly string[];
   input?: string | Uint8Array;
   shell?: boolean;
   /** Called per stdout chunk; a returned string requests an early stop with that reason. */
@@ -27,14 +32,18 @@ function isSensitiveEnvironmentName(name: string): boolean {
   return SENSITIVE_ENV_NAME.test(name);
 }
 
-export function sanitizedEnvironment(extra: EnvironmentValues = {}): Record<string, string | undefined> {
+export function sanitizedEnvironment(
+  extra: EnvironmentValues = {},
+  passEnv: readonly string[] = [],
+): Record<string, string | undefined> {
+  const allowed = new Set(passEnv);
   const env: Record<string, string | undefined> = {};
   for (const [name, value] of Object.entries(process.env)) {
-    if (isSensitiveEnvironmentName(name)) continue;
+    if (!allowed.has(name) && isSensitiveEnvironmentName(name)) continue;
     env[name] = value;
   }
   for (const [name, value] of Object.entries(extra)) {
-    if (isSensitiveEnvironmentName(name)) {
+    if (!allowed.has(name) && isSensitiveEnvironmentName(name)) {
       delete env[name];
       continue;
     }
@@ -112,6 +121,7 @@ export function runProcess(command: string, args: readonly string[], options: Ru
     timeoutMs = 120000,
     maxOutputBytes = DEFAULT_MAX_OUTPUT,
     env = {},
+    passEnv = [],
     input,
     shell = false,
     onChunk,
@@ -120,19 +130,18 @@ export function runProcess(command: string, args: readonly string[], options: Ru
 
   return new Promise((resolve, reject) => {
     // DEP0190: under `shell: true` Node concatenates (never escapes) argv into the command line
-    // and warns when argv is non-empty. Fold argv into the command line ourselves and hand spawn
-    // an empty argv: the spawned command line is byte-identical to Node's own assembly, and the
-    // deprecation warning can never leak onto stderr where the --json error contract lives.
-    const useShell = shell || (process.platform === 'win32' && /\.(cmd|bat)$/i.test(command));
-    const foldArgs = useShell && args.length > 0;
-    const child = spawn(foldArgs ? [command, ...args].join(' ') : command, foldArgs ? [] : args, {
+    // and warns when argv is non-empty. Escape/quote argv per platform rules and hand spawn an
+    // empty argv array whenever shell mode is needed (`.cmd`/`.bat` on Windows or `shell: true`).
+    const launch = prepareProcessLaunch(command, [...args], shell);
+    const child = spawn(launch.command, launch.args, {
       cwd,
-      env: sanitizedEnvironment(env),
-      shell: useShell,
+      env: sanitizedEnvironment(env, passEnv),
+      shell: launch.shell,
       detached: process.platform !== 'win32',
       windowsHide: true,
       stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
     });
+    const stdoutDecoder = new StringDecoder('utf8');
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
     let stdoutStoredBytes = 0;
@@ -182,7 +191,8 @@ export function runProcess(command: string, args: readonly string[], options: Ru
         }
         if (chunk.length > room) outputLimited = true;
         try {
-          const requestedStop = onChunk?.(stream, chunk.toString('utf8'));
+          const decoded = stdoutDecoder.write(chunk);
+          const requestedStop = decoded ? onChunk?.(stream, decoded) : undefined;
           if (typeof requestedStop === 'string' && requestedStop) requestStop(requestedStop);
         } catch (error) {
           callbackError = error as Error;
@@ -200,6 +210,19 @@ export function runProcess(command: string, args: readonly string[], options: Ru
       }
     };
     child.stdout?.on('data', (chunk: Buffer) => append(chunk, 'stdout'));
+    child.stdout?.once('end', () => {
+      if (settled || callbackError) return;
+      try {
+        const trailing = stdoutDecoder.end();
+        if (trailing) {
+          const requestedStop = onChunk?.('stdout', trailing);
+          if (typeof requestedStop === 'string' && requestedStop) requestStop(requestedStop);
+        }
+      } catch (error) {
+        callbackError = error as Error;
+        requestStop('OUTPUT_CALLBACK_ERROR');
+      }
+    });
     child.stderr?.on('data', (chunk: Buffer) => append(chunk, 'stderr'));
     child.once('error', (error) => {
       if (settled) return;
