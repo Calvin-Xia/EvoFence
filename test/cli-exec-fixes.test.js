@@ -15,7 +15,7 @@ import { Ledger, ledgerPath, verifyBundle } from '../dist/lib/ledger.js';
 import { eventHash } from '../dist/lib/ledger/chain.js';
 import { createPiToolStrategyLog } from '../dist/lib/exec/adapter-pi.js';
 import { runBudgetedAdapter } from '../dist/lib/exec/runner-budgeted.js';
-import { runProcess, sanitizedEnvironment } from '../dist/lib/process.js';
+import { runProcess, runTrustedCommand, sanitizedEnvironment } from '../dist/lib/process.js';
 import { redactReviewText } from '../dist/lib/report/kernel-view.js';
 import { runEvolution } from '../dist/lib/runner.js';
 import { sha256, stableStringify } from '../dist/lib/fs.js';
@@ -94,7 +94,7 @@ test('runProcess preserves spaces and metacharacters through batch/shell launche
     const toolDir = path.join(dir, 'dir with spaces');
     await mkdir(toolDir, { recursive: true });
     const echoScript = path.join(toolDir, 'dump-argv.mjs');
-    await writeFile(echoScript, "process.stdout.write(JSON.stringify({ argv: process.argv.slice(2), openai: process.env.OPENAI_API_KEY ?? null, gh: process.env.GITHUB_TOKEN ?? null }));\n");
+    await writeFile(echoScript, "process.stdout.write(JSON.stringify({ argv: process.argv.slice(2), openai: process.env.OPENAI_API_KEY ?? null, gh: process.env.GITHUB_TOKEN ?? null, otherProvider: process.env.ANTHROPIC_API_KEY ?? null, arbitrary: process.env.EVOFENCE_TEST_RUNTIME_VALUE ?? null }));\n");
     const extPath = path.join(toolDir, 'ext with spaces.mjs');
     const pointer = 'Read .evofence-task.md in the current directory and follow it carefully.';
     const tricky = process.platform === 'win32' ? 'a " b & echo INJECTED' : 'a & echo INJECTED';
@@ -109,8 +109,12 @@ test('runProcess preserves spaces and metacharacters through batch/shell launche
 
     const prevOpenAi = process.env.OPENAI_API_KEY;
     const prevGhToken = process.env.GITHUB_TOKEN;
+    const prevOther = process.env.ANTHROPIC_API_KEY;
+    const prevRuntime = process.env.EVOFENCE_TEST_RUNTIME_VALUE;
     process.env.OPENAI_API_KEY = 'sk-adapter-test';
     process.env.GITHUB_TOKEN = 'ghp-must-strip';
+    process.env.ANTHROPIC_API_KEY = 'synthetic-other-provider';
+    process.env.EVOFENCE_TEST_RUNTIME_VALUE = 'synthetic-unlabelled-host-value';
     try {
       const direct = await runProcess(launcher, ['--extension', extPath, pointer, tricky], { timeoutMs: 15000 });
       assert.equal(direct.code, 0, direct.stderr);
@@ -118,6 +122,18 @@ test('runProcess preserves spaces and metacharacters through batch/shell launche
       assert.deepEqual(parsedDirect.argv, ['--extension', extPath, pointer, tricky]);
       assert.equal(parsedDirect.openai, null);
       assert.equal(parsedDirect.gh, null);
+      if (process.platform === 'win32') {
+        const literal = path.join(toolDir, 'launcher %EVOFENCE_WIN_LITERAL% (!) &.cmd');
+        await writeFile(literal, `@echo off\r\n"${process.execPath}" "${echoScript}" %*\r\n`);
+        const argv = ['%EVOFENCE_WIN_LITERAL%', 'value !', 'C:\\literal space\\'];
+        const batch = await runProcess(literal, argv, { env: { EVOFENCE_WIN_LITERAL: 'expanded' } });
+        assert.equal(batch.code, 0, batch.stderr);
+        assert.deepEqual(JSON.parse(batch.stdout).argv, argv);
+      }
+      const probe = await runTrustedCommand('node dump-argv.mjs', { cwd: toolDir });
+      assert.equal(probe.code, 0, probe.stderr);
+      assert.equal(JSON.parse(probe.stdout).openai, null);
+      assert.equal(JSON.parse(probe.stdout).arbitrary, null);
 
       const codexWork = path.join(dir, 'work-codex');
       await mkdir(codexWork, { recursive: true });
@@ -133,6 +149,8 @@ test('runProcess preserves spaces and metacharacters through batch/shell launche
       const parsedAdapter = JSON.parse(adapterRes.stdout);
       assert.equal(parsedAdapter.openai, 'sk-adapter-test');
       assert.equal(parsedAdapter.gh, null);
+      assert.equal(parsedAdapter.otherProvider, null);
+      assert.equal(parsedAdapter.arbitrary, null);
       assert.equal(parsedAdapter.argv.at(-1), taskPointer);
 
       const piWork = path.join(dir, 'work-pi');
@@ -148,6 +166,8 @@ test('runProcess preserves spaces and metacharacters through batch/shell launche
       });
       assert.equal(piRes.code, 0, piRes.stderr);
       const parsedPi = JSON.parse(piRes.stdout);
+      assert.equal(parsedPi.openai, null);
+      assert.equal(parsedPi.otherProvider, null);
       const extIndex = parsedPi.argv.indexOf('--extension');
       assert.notEqual(extIndex, -1);
       assert.match(parsedPi.argv[extIndex + 1], /pi-tool-strategy-extension\.js$/);
@@ -157,6 +177,10 @@ test('runProcess preserves spaces and metacharacters through batch/shell launche
       else process.env.OPENAI_API_KEY = prevOpenAi;
       if (prevGhToken === undefined) delete process.env.GITHUB_TOKEN;
       else process.env.GITHUB_TOKEN = prevGhToken;
+      if (prevOther === undefined) delete process.env.ANTHROPIC_API_KEY;
+      else process.env.ANTHROPIC_API_KEY = prevOther;
+      if (prevRuntime === undefined) delete process.env.EVOFENCE_TEST_RUNTIME_VALUE;
+      else process.env.EVOFENCE_TEST_RUNTIME_VALUE = prevRuntime;
     }
   } finally {
     await rm(dir, RM_OPTS);
@@ -329,13 +353,31 @@ test('correctness-only evolution (require_objective_improvement: false, empty ob
     assert.equal(outcome.status, 'ACCEPTED');
     assert.ok(outcome.active_generation);
 
-    const ledger = new Ledger(ledgerPath(repo), { readOnly: true });
+    const ledger = new Ledger(ledgerPath(repo));
     try {
       assert.equal(ledger.verifyIntegrity().valid, true);
       const diff = await generationDiff({ root: repo, ledger, generationId: outcome.active_generation.generation_id });
       assert.equal(diff.accepted, true);
       assert.equal(diff.objective?.score, null);
       assert.equal(diff.objective?.improvement, null);
+      const generation = outcome.active_generation;
+      const ref = `refs/evofence/generations/${generation.generation_id}`;
+      const activeKey = 'active_generation';
+      ledger.db.prepare('UPDATE state SET value = ? WHERE key = ?').run('unknown-row', activeKey);
+      await assert.rejects(generationDiff({ root: repo, ledger, generationId: generation.generation_id }), /generation metadata/);
+      ledger.db.prepare('UPDATE state SET value = ? WHERE key = ?').run(generation.generation_id, activeKey);
+      await git(repo, ['update-ref', '-d', ref]);
+      await assert.rejects(generationDiff({ root: repo, ledger, generationId: generation.generation_id }), /Git ref .* is missing/);
+      await git(repo, ['update-ref', ref, generation.sha]);
+      ledger.db.exec('DROP TRIGGER events_no_update');
+      ledger.db.prepare("UPDATE events SET event_type = 'evidence.candidate' WHERE event_type = 'evidence.baseline'").run();
+      let previous = '0'.repeat(64);
+      for (const row of ledger.db.prepare('SELECT * FROM events ORDER BY seq').all()) {
+        const hash = eventHash({ ...row, previous_hash: previous });
+        ledger.db.prepare('UPDATE events SET previous_hash = ?, event_hash = ? WHERE seq = ?').run(previous, hash, row.seq);
+        previous = hash;
+      }
+      await assert.rejects(generationDiff({ root: repo, ledger, generationId: generation.generation_id }), /no preceding evidence\.baseline/);
     } finally {
       ledger.close();
     }
@@ -352,9 +394,12 @@ test('runBudgetedAdapter checks tokens before cost on post-invocation overshoot'
     runId: 'run-order',
     adapter: 'pi',
     config: {},
+    contract: { budgets: { max_iterations: 1, max_wall_clock_ms: 60_000,
+      max_failed_candidates: 2, max_consecutive_no_improvement: 2, max_tokens: 100, max_usd: 1 } },
+    limitIterations: 1, wallClockLimit: 60_000, deadlineAt: Date.now() + 60_000, canTerminateProcessTree: true,
     tokenLimit: 100,
     costLimitMicros: 1_000_000,
-    state: { observedTokens: 0, observedCostMicros: 0, costTotalUnknown: false },
+    state: { observedTokens: 0, observedCostMicros: 0, costTotalUnknown: false, failureCount: 0, noImprovementCount: 0 },
     outcome: {},
     adapterRunner: async () => ({
       code: 0,
@@ -497,6 +542,8 @@ test('generationDiff verifies generation git ref, proposal iteration match, miss
       await assert.rejects(generationDiff({ root: repo, ledger, generationId: 'g2' }), /refs\/evofence\/generations\/g2/);
       await git(repo, ['update-ref', 'refs/evofence/generations/g2', sha2]);
       assert.equal((await generationDiff({ root: repo, ledger, generationId: 'g2' })).generation_id, 'g2');
+      ledger.recordGeneration({ generation_id: 'wrong-parent', run_id: 'legacy-import', sha: sha2, parent_sha: baseSha });
+      await assert.rejects(generationDiff({ root: repo, ledger, generationId: 'wrong-parent' }), /actual Git parent/);
 
       // Forged ancestor proposal (wrong iteration) must fail diff on g2!
       ledger.db.exec('DROP TRIGGER IF EXISTS events_no_update');

@@ -82,11 +82,17 @@ function evaluation(revision: AssetRevision, ref: ArtifactRef, input: DecisionIn
 export function recordDecision(snapshot: RegistrySnapshot, input: DecisionInput, ports: RegistryPorts): StoreResult<RegistrySnapshot> {
   const mode: DecisionMode = input.mode ?? 'confirmatory';
   if (!['confirmatory', 'trial'].includes(mode)) return storeFail('EFK_SCHEMA_INVALID', 'invalid decision mode');
+  if (mode === 'trial' ? !Number.isSafeInteger(input.trialExpiresAt) || input.trialExpiresAt! <= input.at
+    : input.trialExpiresAt !== undefined) return storeFail('EFK_SCHEMA_INVALID', 'trial decisions need an explicit future expiry');
   const ref = decode('AssetRef', input.asset); if (!ref.ok) return ref;
   const time = decode('Instant', input.at); if (!time.ok) return time;
   const revision = findRevision(snapshot, input.asset);
   if (revision === undefined) return storeFail('EFK_ASSET_QUALIFICATION_INVALID', 'decision targets an unregistered asset revision');
-  const q = qualification(snapshot, input.asset, input.context); if (!q.ok) return q;
+  const q = qualification(snapshot, input.asset, input.context, undefined, mode); if (!q.ok) return q;
+  const sameScope = (context: typeof input.context | null) => context !== null
+    && canonical({ ...context, at: 0 }) === canonical({ ...input.context, at: 0 });
+  const withinPriorTrial = (event: RegistrySnapshot['history'][number]) => mode === 'trial' && event.trialExpiresAt !== undefined
+    && input.trialExpiresAt! <= event.trialExpiresAt && sameScope(event.context);
   if (input.context.at !== input.at) return storeFail('EFK_SCHEMA_INVALID', 'decision and context time must be identical');
   const invalid = invalidation(snapshot, revision, input.at);
   if (invalid.length > 0) return storeFail(invalid[0], 'asset or its dependency is revoked/expired');
@@ -118,10 +124,13 @@ export function recordDecision(snapshot: RegistrySnapshot, input: DecisionInput,
       }
     } else {
       for (const dep of revision.candidate.dependencies) {
-        const dependency = qualification(snapshot, dep, input.context); if (!dependency.ok) return dependency;
+        const dependency = qualification(snapshot, dep, input.context, undefined, mode); if (!dependency.ok) return dependency;
         if (!dependency.value.eligible) return storeFail('EFK_ASSET_QUALIFICATION_INVALID', 'promotion requires qualified compatible dependencies');
       }
       const validated = snapshot.history.filter(e => sameRevision(e.asset, input.asset) && e.state === 'validated').at(-1)!;
+      if (validated.decisionMode === 'trial' && !withinPriorTrial(validated)) {
+        return storeFail('EFK_ASSET_SCOPE_DENIED', 'promotion exceeds its validation trial scope or expiry');
+      }
       const candidate = object(validated.evidenceRef!, 'DecisionRecord', input.at, ports); if (!candidate.ok) return candidate;
       if (canonical(candidate.value.evaluationReceiptRef) !== canonical(evidence)) {
         return storeFail('EFK_ASSET_QUALIFICATION_INVALID', 'promotion substituted the validated evaluation receipt');
@@ -134,10 +143,13 @@ export function recordDecision(snapshot: RegistrySnapshot, input: DecisionInput,
     const receipt = object(receiptRef, 'ActivationReceipt', input.at, ports); if (!receipt.ok) return receipt;
     const a = receipt.value as ActivationReceipt;
     for (const dep of revision.candidate.dependencies) {
-      const dependency = qualification(snapshot, dep, input.context); if (!dependency.ok) return dependency;
+      const dependency = qualification(snapshot, dep, input.context, undefined, mode); if (!dependency.ok) return dependency;
       if (!dependency.value.usable) return storeFail('EFK_ASSET_QUALIFICATION_INVALID', 'activation requires dependencies active in the same context');
     }
     const promoted = snapshot.history.filter(e => sameRevision(e.asset, input.asset) && e.state === 'promoted').at(-1)!;
+    if ((promoted.decisionMode ?? 'confirmatory') !== mode || (mode === 'trial' && !withinPriorTrial(promoted))) {
+      return storeFail('EFK_ASSET_SCOPE_DENIED', 'activation differs from the promotion mode, trial scope or expiry');
+    }
     const promotion = object(promoted.evidenceRef!, 'DecisionRecord', input.at, ports); if (!promotion.ok) return promotion;
     if (receiptRef.producer.kind !== 'host-adapter' || !sameRevision(a.asset as AssetRef, input.asset) ||
       a.hostSessionId !== input.context.hostSessionId || canonical(a.scope) !== canonical(input.context.scope) ||
@@ -146,6 +158,10 @@ export function recordDecision(snapshot: RegistrySnapshot, input: DecisionInput,
     }
     if (a.actualStatus !== 'active' || a.newSnapshot === null) {
       return storeFail('EFK_ACTIVATION_UNCONFIRMED', 'activation has no confirmed actual new snapshot');
+    }
+    if (promoted.decisionMode === undefined) {
+      const historical = evaluation(revision, a.evaluationRef as ArtifactRef, input, ports, 'confirmatory');
+      if (!historical.ok) return historical;
     }
     expiresAt = earliestExpiry([input.decisionRef, receiptRef, a.previousSnapshot, a.newSnapshot, a.evaluationRef]);
     for (const snapshotRef of [a.previousSnapshot, a.newSnapshot]) {
@@ -166,8 +182,10 @@ export function recordDecision(snapshot: RegistrySnapshot, input: DecisionInput,
     }
     const auth = ports.authorize('activate', input.asset, input.context, a.authorizationRef as string, input.at); if (!auth.ok) return auth;
   }
+  if (input.trialExpiresAt !== undefined) expiresAt = Math.min(expiresAt ?? input.trialExpiresAt, input.trialExpiresAt);
   return storeOk(appendEvent(snapshot, { asset: revision.candidate.asset, at: input.at, state: d.outcome as 'validated' | 'promoted' | 'active',
-    evidenceRef: input.decisionRef, context: d.kind === 'activation' ? input.context : null, expiresAt }));
+    evidenceRef: input.decisionRef, context: d.kind === 'activation' || mode === 'trial' ? input.context : null,
+    decisionMode: mode, expiresAt, ...(input.trialExpiresAt === undefined ? {} : { trialExpiresAt: input.trialExpiresAt }) }));
 }
 export interface RevocationInput {
   readonly asset: AssetRef; readonly evidenceRef: ArtifactRef; readonly authorizationRef: string; readonly at: number;

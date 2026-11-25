@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "EvoFence session binding",
+    "description": "Binds a DSH agent session to an EvoFence kernel journal when the profile provides an evofenceRuntime service: the native session keeps its model, instructions and tools, while tool calls, model requests and outcomes travel through EvoFence policy and evidence. Without that service the bundle loads idle: no session is delegated and no evofence_ tool appears in any agent schema. A governed session sees evofence_status and evofence_continue; evofence_pause, evofence_resume, evofence_reconcile and evofence_evaluate are registered for the host but withheld from the model schema. The native agent must carry a maxTokens value within the session output budget before EvoFence dispatch, and an unconfirmed native outcome is never replayed automatically. Turning the bundle off stops all EvoFence interception; ordinary DSH sessions continue unchanged."
+  }
+}

@@ -10,6 +10,9 @@ export { resolveExecutableOnPath };
 
 const DEFAULT_MAX_OUTPUT = 1_048_576;
 const SENSITIVE_ENV_NAME = /(?:^|[_-])(?:TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|BEARER|COOKIE|SESSION)(?:$|[_-])|(?:^|[_-])(?:API|ACCESS|PRIVATE|CLIENT|SIGNING|ENCRYPTION)[_-]?KEY(?:$|[_-])|(?:ASKPASS|AUTH_SOCK|KUBECONFIG|DOCKER_CONFIG)$/i;
+const PROCESS_ENV = ['PATH', 'PATHEXT', 'SYSTEMROOT', 'SYSTEMDRIVE', 'WINDIR', 'COMSPEC',
+  'TEMP', 'TMP', 'TMPDIR', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ', 'TERM'];
+const envKey = (name: string) => process.platform === 'win32' ? name.toUpperCase() : name;
 
 /** Environment overlay accepted by `runProcess`; `null`/`undefined` removes the variable. */
 export type EnvironmentValues = Record<string, string | null | undefined>;
@@ -21,6 +24,7 @@ export interface RunProcessOptions {
   maxOutputBytes?: number;
   env?: EnvironmentValues;
   passEnv?: readonly string[];
+  restrictInheritedEnv?: boolean;
   input?: string | Uint8Array;
   shell?: boolean;
   /** Called per stdout chunk; a returned string requests an early stop with that reason. */
@@ -35,20 +39,24 @@ function isSensitiveEnvironmentName(name: string): boolean {
 export function sanitizedEnvironment(
   extra: EnvironmentValues = {},
   passEnv: readonly string[] = [],
+  restrictInherited = false,
 ): Record<string, string | undefined> {
-  const allowed = new Set(passEnv);
+  const allowed = new Set(passEnv.map(envKey));
+  const base = new Set(PROCESS_ENV.map(envKey));
   const env: Record<string, string | undefined> = {};
   for (const [name, value] of Object.entries(process.env)) {
-    if (!allowed.has(name) && isSensitiveEnvironmentName(name)) continue;
-    env[name] = value;
+    const key = envKey(name);
+    if (!allowed.has(key) && (isSensitiveEnvironmentName(name) || (restrictInherited && !base.has(key)))) continue;
+    env[key] = value;
   }
   for (const [name, value] of Object.entries(extra)) {
-    if (!allowed.has(name) && isSensitiveEnvironmentName(name)) {
-      delete env[name];
+    const key = envKey(name);
+    if (!allowed.has(key) && isSensitiveEnvironmentName(name)) {
+      delete env[key];
       continue;
     }
-    if (value === undefined || value === null) delete env[name];
-    else env[name] = String(value);
+    if (value === undefined || value === null) delete env[key];
+    else env[key] = String(value);
   }
   return env;
 }
@@ -61,7 +69,8 @@ async function taskkillProcessTree(pid: number): Promise<boolean> {
       settled = true;
       resolve(success);
     };
-    const killer = spawn('taskkill.exe', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+    const killer = spawn('taskkill.exe', ['/PID', String(pid), '/T', '/F'],
+      { stdio: 'ignore', windowsHide: true, env: sanitizedEnvironment({}, [], true) });
     killer.once('error', () => finish(false));
     killer.once('close', (code) => finish(code === 0));
   });
@@ -99,7 +108,8 @@ async function closesWithin(closePromise: Promise<unknown>, timeoutMs: number): 
 
 export async function canTerminateProcessTree(): Promise<boolean> {
   if (process.platform !== 'win32') return true;
-  const probe = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 10000)'], { stdio: 'ignore', windowsHide: true });
+  const probe = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 10000)'],
+    { stdio: 'ignore', windowsHide: true, env: sanitizedEnvironment({}, [], true) });
   const started = await new Promise<boolean>((resolve) => {
     probe.once('spawn', () => resolve(true));
     probe.once('error', () => resolve(false));
@@ -122,6 +132,7 @@ export function runProcess(command: string, args: readonly string[], options: Ru
     maxOutputBytes = DEFAULT_MAX_OUTPUT,
     env = {},
     passEnv = [],
+    restrictInheritedEnv = false,
     input,
     shell = false,
     onChunk,
@@ -135,8 +146,9 @@ export function runProcess(command: string, args: readonly string[], options: Ru
     const launch = prepareProcessLaunch(command, [...args], shell);
     const child = spawn(launch.command, launch.args, {
       cwd,
-      env: sanitizedEnvironment(env, passEnv),
+      env: { ...sanitizedEnvironment(env, passEnv, restrictInheritedEnv), ...launch.env },
       shell: launch.shell,
+      windowsVerbatimArguments: launch.windowsVerbatimArguments,
       detached: process.platform !== 'win32',
       windowsHide: true,
       stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
@@ -274,8 +286,8 @@ export function runProcess(command: string, args: readonly string[], options: Ru
   });
 }
 
-export async function runTrustedCommand(command: string, { cwd, timeoutMs = 120000, maxOutputBytes = DEFAULT_MAX_OUTPUT, env = {} }: Omit<RunProcessOptions, 'input' | 'shell' | 'onChunk' | 'stopGraceMs'> = {}): Promise<TrustedCommandResult> {
-  const result = await runProcess(command, [], { cwd, timeoutMs, maxOutputBytes, env, shell: true });
+export async function runTrustedCommand(command: string, { cwd, timeoutMs = 120000, maxOutputBytes = DEFAULT_MAX_OUTPUT, env = {} }: Pick<RunProcessOptions, 'cwd' | 'timeoutMs' | 'maxOutputBytes' | 'env'> = {}): Promise<TrustedCommandResult> {
+  const result = await runProcess(command, [], { cwd, timeoutMs, maxOutputBytes, env, shell: true, restrictInheritedEnv: true });
   return { ...result, command };
 }
 

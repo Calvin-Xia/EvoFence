@@ -14,7 +14,8 @@ import type { PromotionPorts, PromotionRecord } from './types.js';
 
 function effectFor(ports: PromotionPorts, record: PromotionRecord, effect: Effect): StoreResult<AuthorizedEffect> {
   const at = ports.clock.now(), context = { ...record.context, at };
-  const rule = authorize(ports, record.ruleId, 'activate', record.asset, context, false); if (!rule.ok) return rule;
+  const rule = authorize(ports, record.ruleId, 'activate', record.asset, context,
+    record.mode === 'promotion' && record.decisionMode === 'trial'); if (!rule.ok) return rule;
   if (rule.value.authorizationRef !== record.authorizationRef || effect.authorityRef !== record.authorizationRef ||
     effect.kind !== 'host.activate' || effect.binding.sessionId !== ports.sessionId || effect.binding.hostSessionId !== context.hostSessionId ||
     effect.binding.baseDigest !== context.baseDigest || effect.binding.nodeId !== rule.value.authority.node.nodeId ||
@@ -73,7 +74,7 @@ export function settle(ports: PromotionPorts, promotionId: string, receipt: Rece
     }
     if (record.mode === 'promotion') {
       const planned = decision(ports, registry, 'activation', `activation:${promotionId}`, record.asset,
-        record.evaluationRef, ref, record.ruleId, { ...record.context, at });
+        record.evaluationRef, ref, record.ruleId, { ...record.context, at }, record.decisionMode, record.trialExpiresAt);
       if (planned.ok) { registry = planned.value.registry; activationDecisionRef = planned.value.ref; }
       else qualificationError = planned.error;
     } else {
@@ -134,8 +135,8 @@ export async function activate(ports: PromotionPorts, promotionId: string, effec
   if (!observed.value.idle) return storeFail('EFK_ACTIVATION_NOT_SETTLED', 'activation needs a host safe point');
   const at = ports.clock.now();
   if (!record.restoreBase) {
-    const q = qualification(state.registry, record.asset, { ...record.context, at }); if (!q.ok) return q;
-    if (!q.value.eligible) return storeFail(q.value.reasons[0], 'activation qualification is no longer eligible');
+    const q = qualification(state.registry, record.asset, { ...record.context, at }, undefined, record.decisionMode); if (!q.ok) return q;
+    if (!q.value.eligible) return storeFail(q.value.reasons[0] ?? 'EFK_ASSET_QUALIFICATION_INVALID', 'activation qualification is no longer eligible');
   } else {
     const baseBytes = readArtifact(record.targetSnapshot!, 'asset-staging', at, ports.registry.artifacts);
     if (!baseBytes.ok) return baseBytes;

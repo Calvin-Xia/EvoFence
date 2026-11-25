@@ -5,11 +5,16 @@ import crypto from 'node:crypto';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
+import { nativePackageSkipReason } from './native-test-support.mjs';
+import { DSH_HOST_VERSION, isSupportedDshVersion } from '../../dist/hosts/dsh/version.js';
 
-export const expectedVersion = '0.2.0-rc.2';
 export const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+export const readJson = file => JSON.parse(fs.readFileSync(file, 'utf8'));
+export const expectedRange = readJson(path.join(root, 'integrations/deepseek-harness/package.json')).engines.dsh;
+const versionMatches = (version, requirement) => requirement === expectedRange
+  ? isSupportedDshVersion(version) : version === requirement;
 export const outputRoot = path.join(root, '.evofence/out/probes/dsh');
-export function resolvePackageRoot(env = process.env, platform = process.platform, homedir = os.homedir()) {
+export function resolvePackageRoot(env = process.env, platform = process.platform, homedir = os.homedir(), requirement = expectedRange) {
   if (env.EVOFENCE_DSH_PACKAGE_ROOT) {
     return path.resolve(env.EVOFENCE_DSH_PACKAGE_ROOT);
   }
@@ -24,22 +29,37 @@ export function resolvePackageRoot(env = process.env, platform = process.platfor
     '/usr/local/lib/node_modules/@deepseek-ai/dsh',
     '/usr/lib/node_modules/@deepseek-ai/dsh',
   ].filter(Boolean);
-  for (const candidate of candidates) {
-    if (fs.existsSync(path.join(candidate, 'package.json'))) return path.resolve(candidate);
-  }
+  const installed = candidates.filter(candidate => fs.existsSync(path.join(candidate, 'package.json')));
+  const matches = candidate => {
+    try {
+      const pkg = readJson(path.join(candidate, 'package.json'));
+      return pkg.name === '@deepseek-ai/dsh' && versionMatches(pkg.version, requirement);
+    } catch { return false; }
+  };
+  const preferred = installed.find(matches);
+  if (preferred) return path.resolve(preferred);
   const npmCmd = platform === 'win32' ? 'npm.cmd' : 'npm';
   const probed = spawnSync(npmCmd, ['root', '-g'], { encoding: 'utf8', shell: platform === 'win32', timeout: 5000 });
   if (probed.status === 0 && probed.stdout) {
     const globalRoot = probed.stdout.trim();
     if (globalRoot) {
       const candidate = path.join(globalRoot, '@deepseek-ai/dsh');
-      if (fs.existsSync(path.join(candidate, 'package.json'))) return path.resolve(candidate);
+      if (matches(candidate)) return path.resolve(candidate);
+      if (fs.existsSync(path.join(candidate, 'package.json'))) installed.push(candidate);
     }
   }
-  return path.resolve(candidates[0]);
+  return path.resolve(installed[0] ?? candidates[0]);
 }
 export const packageRoot = resolvePackageRoot();
-export const readJson = file => JSON.parse(fs.readFileSync(file, 'utf8'));
+export function nativeDshSkipReason(directory, version, rootVariable) {
+  const absent = nativePackageSkipReason(directory, '@deepseek-ai/dsh', rootVariable);
+  if (absent || process.env[rootVariable] !== undefined) return absent;
+  const installed = readJson(path.join(directory, 'package.json'));
+  if (installed.name === '@deepseek-ai/dsh' && !versionMatches(installed.version, version)) {
+    return `This native suite requires @deepseek-ai/dsh ${version}; set ${rootVariable} to that installation`;
+  }
+  return false;
+}
 const digest = file => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 const outputFiles = new Set(['VERSION-PIN.json', 'HOST-MANIFEST.json', 'offline-trace.json', 'live-trace.json']);
 
@@ -59,15 +79,16 @@ export function writeJson(name, value) {
   fs.writeFileSync(path.join(outputRoot, name), JSON.stringify(value, null, 2) + '\n');
 }
 
-export const modules = [
-  'dsh-agent', 'dsh-agent-loop', 'dsh-tools', 'dsh-experimental-agent-team',
+const sharedModules = [
+  'dsh-agent', 'dsh-agent-loop', 'dsh-tools',
   'dsh-session', 'dsh-session-projection', 'dsh-session-persistence-jsonl',
   'dsh-session-stats', 'dsh-llm', 'dsh-home-paths', 'dsh-system-prompt',
   'dsh-session-persistence', 'dsh-subagent', 'dsh-subagent-spawn-in-process',
-  'dsh-subagent-fork-in-process', 'dsh-subagent-in-process-driver',
+  'dsh-subagent-fork-in-process',
 ];
+const currentModules = [...sharedModules, 'dsh-agent-team', 'dsh-tool-executor-native', 'dsh-fs-local', 'dsh-working-directory'];
 
-export function inspectInstallation() {
+export function inspectInstallation(packageRoot = resolvePackageRoot()) {
   const manifestFile = path.join(packageRoot, 'package.json');
   if (!fs.existsSync(manifestFile)) return { available: false, error: 'DSH_PACKAGE_MISSING', packageRoot };
   const pkg = readJson(manifestFile);
@@ -76,10 +97,11 @@ export function inspectInstallation() {
   const files = ['package.json', 'lib/bin.js'].filter(file => fs.existsSync(path.join(packageRoot, file)))
     .map(file => ({ package: pkg.name, version: pkg.version, file, sha256: digest(path.join(packageRoot, file)) }));
   const packages = [];
-  for (const name of modules) {
+  for (const name of currentModules) {
     try {
       const file = resolve.resolve('@deepseek-ai/' + name + '/package.json');
       const info = readJson(file);
+      if (info.name !== '@deepseek-ai/' + name) throw new Error('unexpected SDK package identity');
       const dir = path.dirname(file);
       packages.push({ name: info.name, version: info.version, directory: fs.realpathSync(dir) });
       for (const relative of ['package.json', 'lib/index.js', 'lib/types/index.d.ts',
@@ -103,7 +125,7 @@ export function inspectDeclarations(installation) {
     ['dsh-agent', 'lib/types/runtime-types.d.ts', ['agent/created', 'agent/disposed', 'agent/status', 'agent/pre-step', 'agent/request', 'agent/request-error', 'agent/assistant-stream', 'cancel(', 'whenIdle(']],
     ['dsh-agent', 'lib/types/index.d.ts', ['create(', 'resume(', 'currentInitiator(', 'requireInitiator(', 'withInitiator<']],
     ['dsh-tools', 'lib/types/index.d.ts', ['tools/pre-execute', 'tools/result', 'agent?: Agent', 'execute(', 'guard(guard:']],
-    ['dsh-experimental-agent-team', 'lib/types/index.d.ts', ['membership(', 'tryMembership(', 'listMembers(', 'spawnTeammate(', 'sendMessage(', 'createTask(', 'getTask(', 'listTasks(', 'updateTask(', 'waitForChange(', 'interrupt(']],
+    ['dsh-agent-team', 'lib/types/index.d.ts', ['setEnabled(', 'createTask(', 'getTask(', 'listTasks(', 'updateTask(']],
     ['dsh-session-projection', 'lib/types/index.d.ts', ['stateVersion:', 'register<', 'restore(', 'apply(']],
     ['dsh-session-persistence-jsonl', 'lib/types/index.d.ts', ['Jsonl', 'open(']],
     ['dsh-llm', 'lib/types/types.d.ts', ['Usage', 'inputTokens', 'outputTokens', 'usage']],
@@ -123,8 +145,8 @@ export function inspectDeclarations(installation) {
   return observations;
 }
 
-export function inspectCliVersion() {
-  const bin = path.join(packageRoot, 'lib/bin.js');
+export function inspectCliVersion(packageDirectory = packageRoot) {
+  const bin = path.join(packageDirectory, 'lib/bin.js');
   if (!fs.existsSync(bin)) return { status: 'not-run', reason: 'CLI entry missing' };
   // Only launcher --version; profile boot/config introspection would read user state.
   const env = Object.fromEntries(['SystemRoot', 'WINDIR', 'PATH', 'PATHEXT', 'TEMP', 'TMP']
@@ -149,13 +171,13 @@ export async function inspectHome(installation) {
     source: process.env.DSH_HOME?.trim() ? 'DSH_HOME' : 'OS-home/.dsh',
     exists: fs.existsSync(resolved), homeDirStatOnly: true, dshHomeFileContentsRead: false,
     accessScope: 'Probe calls the installed home resolver and checks directory existence; dependency-internal credential access is not instrumented',
-    targetVersionVerified: pkg.version === expectedVersion };
+    targetVersionVerified: pkg.version === installation.version };
 }
 
-export function versionFailure(installation, cli) {
+export function versionFailure(installation, cli, targetVersion = expectedRange) {
   if (!installation.available) return installation.error;
-  if (installation.version !== expectedVersion || cli.version !== expectedVersion) return 'DSH_VERSION_MISMATCH';
-  if (installation.packages.some(pkg => pkg.version !== expectedVersion)) return 'DSH_DEPENDENCY_VERSION_MISMATCH';
+  if (!versionMatches(installation.version, targetVersion) || cli.version !== installation.version) return 'DSH_VERSION_MISMATCH';
+  if (installation.packages.some(pkg => typeof pkg.version !== 'string')) return 'DSH_DEPENDENCY_VERSION_MISMATCH';
   return null;
 }
 
@@ -165,8 +187,10 @@ export function refusePaidPath() {
     paidRequests: 0, credentialsRead: false, budgetMutated: false };
 }
 
-export async function loadNative() {
-  const require = createRequire(path.join(packageRoot, 'package.json'));
+export async function loadNative(packageDirectory = packageRoot) {
+  const manifest = path.join(packageDirectory, 'package.json');
+  const require = createRequire(manifest);
+  const modules = currentModules;
   const result = {};
   for (const name of ['cordis', ...modules, 'zod']) {
     const specifier = name === 'zod' ? name : '@deepseek-ai/' + name;
@@ -175,7 +199,7 @@ export async function loadNative() {
   return result;
 }
 
-export function provenance() {
+export function provenance(targetVersion = DSH_HOST_VERSION) {
   const logCandidates = [
     process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'npm-cache/_logs') : null,
     path.join(os.homedir(), 'AppData/Local/npm-cache/_logs'),
@@ -194,13 +218,9 @@ export function provenance() {
   const logSequenceVerified = evidence.length === 2 && evidence.every(item => item.observedArgv);
   const integrationFile = path.join(root, 'integrations/deepseek-harness/package.json');
   const integration = readJson(integrationFile);
-  const dshPeers = Object.entries(integration.peerDependencies ?? {})
-    .filter(([pkgName]) => pkgName === '@deepseek-ai/dsh' || pkgName.startsWith('@deepseek-ai/dsh-'));
-  const compatibleWithDeclaredExactVersions = integration.engines?.dsh === expectedVersion
-    && dshPeers.length > 0
-    && dshPeers.every(([, version]) => version === expectedVersion);
+  const compatibleWithDeclaredHostRange = versionMatches(targetVersion, integration.engines?.dsh);
   return {
-    drift: { observedExternalChange: true, from: '0.1.7-rc.1', to: expectedVersion,
+    drift: { observedExternalChange: true, from: '0.1.7-rc.1', to: '0.2.0-rc.2',
       observationSource: 'Orchestrator session report; historical transition is not independently reproduced by this artifact',
       verificationStatus: logSequenceVerified ? 'verified-log-sequence' : 'unverified',
       beforeObservation: { localTime: '2026-10-01 17:57 Asia/Shanghai', source: 'Orchestrator reports prior dsh --version; not re-observed by this probe' },
@@ -219,8 +239,8 @@ export function provenance() {
       targetChangeAuthorizedBy: 'User reply: 就用最新版; orchestrator explicitly selects 0.2.0-rc.2' },
     integrationGap: { file: 'integrations/deepseek-harness/package.json', sha256: digest(integrationFile),
       name: integration.name, version: integration.version, engines: integration.engines,
-      peerDependencies: integration.peerDependencies, observedHostVersion: expectedVersion,
-      compatibleWithDeclaredExactVersions, runtimeCompatibility: 'unverified', mutated: false },
+      peerDependencies: integration.peerDependencies, observedHostVersion: targetVersion,
+      compatibleWithDeclaredHostRange, runtimeCompatibility: 'unverified', mutated: false },
   };
 }
 

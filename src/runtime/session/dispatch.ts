@@ -1,5 +1,6 @@
 /** A claimed effect is never sent twice, even when the subsequent host call throws. */
 import { grantCovers, verifyBoardAuthority, verifyEffect } from '../host-port/index.js';
+import { handoffDispatch } from '../host-port/dispatch-ownership.js';
 import { asInstant } from '../../protocol/index.js';
 import { storeFail, storeOk } from '../../kernel/store/index.js';
 import { readArtifact, type ArtifactRef as ConsumerArtifact } from '../../kernel/artifacts/index.js';
@@ -46,9 +47,15 @@ export async function dispatchPending(ports: SessionPorts, seed: SessionSeed,
     const claimId = idFor(ports, 'dispatch', [effect.effectId, state.epoch]);
     const claimed = ports.store.dispatchEffect(sessionId, { expectedRevision: state.revision, epoch: state.epoch, effectId: effect.effectId, claimId });
     if (!claimed.ok) return claimed;
-    // No catch: an unexpected port failure remains visible, while the committed claim recovers as unknown.
+    if (claimed.value.disposition !== 'committed') {
+      return storeFail('EFK_EFFECT_NON_IDEMPOTENT_RETRY', 'existing dispatch must reconcile before any new host call', [effect.effectId]);
+    }
+    // A synchronous or asynchronous host failure leaves the committed claim unknown.
     attempted.push(effect.effectId);
-    const executed = await ports.host.execute(authorized.value);
+    const endHandoff = handoffDispatch(authorized.value, claimId, claimed.value.revision);
+    let executed;
+    try { executed = await ports.host.execute(authorized.value); }
+    finally { endHandoff(); }
     if (!executed.ok) return executed;
     const received = receiveReceipt(ports, seed, executed.value);
     if (!received.ok) return received;

@@ -3,10 +3,9 @@ import assert from 'node:assert/strict';
 import { fixture, value, deadline } from './l3-dsh-fixtures.test.js';
 import { nativeUsage, invocationUsage } from '../dist/hosts/dsh/index.js';
 import { node, graph, PROTOCOL, digestPort, canonical, harness } from './l2-runtime-support.test.js';
-import { packageRoot } from '../scripts/probes/dsh-probe-support.mjs';
-import { nativePackageSkipReason } from '../scripts/probes/native-test-support.mjs';
+import { expectedRange, nativeDshSkipReason, packageRoot } from '../scripts/probes/dsh-probe-support.mjs';
 
-const nativeSkip = nativePackageSkipReason(packageRoot, '@deepseek-ai/dsh', 'EVOFENCE_DSH_PACKAGE_ROOT');
+const nativeSkip = nativeDshSkipReason(packageRoot, expectedRange, 'EVOFENCE_DSH_PACKAGE_ROOT');
 const nativeTest = (name, fn) => test(name, { skip: nativeSkip }, fn);
 
 nativeTest('DoD1: same native session continues and resumes the same kernel journal without model replay', async t => {
@@ -133,7 +132,8 @@ nativeTest('DoD2: removed context hook cannot confirm an evolution turn; ordinar
   const status = value(f.binding.status(f.h.seed.sessionId));
   assert.equal(status.dispatchMode, 'paused'); assert.equal(status.health, 'degraded');
   assert.equal(status.unknownEffectIds.length, 1);
-  await f.ordinary(); assert.equal(f.requests.length, 2);
+  assert.equal(f.requests.length, 0, 'the request hook refuses without pre-step authorization');
+  await f.ordinary(); assert.equal(f.requests.length, 1);
 });
 
 nativeTest('DoD2: plugin uninstall preserves native loop and tools but denies pending evolution', async t => {
@@ -197,7 +197,7 @@ nativeTest('cp3: resume and reconcile never replay a claimed unknown native acti
 nativeTest('cp2: native continue tool queues once and executes after the same caller turn settles', async t => {
   const f = await fixture(); t.after(() => f.close());
   // Native ToolRuntime dispatch, while its ordinary loop is idle, is still the real pipeline.
-  const result = await f.ctx.tools.execute({ callId: f.sdk['dsh-llm'].ToolCallId('continue-native'), name: 'evofence_continue', arguments: {}, agent: f.handle.agent, signal: new AbortController().signal });
+  const result = await f.callTool(f.handle.agent, 'continue-native', 'evofence_continue');
   assert.equal(result.isError, false);
   value(await deadline(f.binding.settle(f.h.seed.sessionId)));
   assert.equal(f.requests.length, 1); assert.equal(f.requests[0].sessionId, f.handle.agent.id);
@@ -241,19 +241,46 @@ nativeTest('A15: board owner is accepted only as the projection of an actual cur
 nativeTest('boundary: native operations reject an impersonated caller and wrong version', async t => {
   const f = await fixture(); t.after(() => f.close());
   const impostor = { ...f.handle.agent, id: f.handle.agent.id };
-  const result = await f.ctx.tools.execute({ callId: f.sdk['dsh-llm'].ToolCallId('impostor'), name: 'evofence_status', arguments: {}, agent: impostor, signal: new AbortController().signal });
+  const result = await f.callTool(impostor, 'impostor', 'evofence_status');
   assert.equal(JSON.parse(result.value).error.code, 'EFK_AUTHORITY_DENIED');
   const { createDshBinding } = await import('../dist/hosts/dsh/index.js');
-  assert.throws(() => createDshBinding(f.ctx, { ...f.composition, version: '0.1.7-rc.1' }), /exact version/);
+  assert.throws(() => createDshBinding(f.ctx, { ...f.composition, version: '0.1.7-rc.1' }), />=0\.2\.2-rc\.5/);
 });
 
 nativeTest('cp2: native multi-step evolution cannot spend an unreserved implicit model request', async t => {
-  const f = await fixture(); t.after(() => f.close()); f.mode.value = 'tools';
+  const control = await fixture(); t.after(() => control.close()); control.mode.value = 'tools';
+  await control.ordinary();
+  assert.equal(control.executed.echo, 1);
+  assert.equal(control.requests.length, 2, 'the same native provider really runs again after the tool result');
+
+  const h = harness({ budget: { maxRequests: 1, maxConcurrentRequests: 1 } });
+  const f = await fixture({ harness: h }); t.after(() => f.close()); f.mode.value = 'tools';
   value(await f.binding.step(f.h.seed.sessionId));
   assert.equal(f.requests.length, 1, 'second implicit native request was stopped before the adapter');
   assert.equal(value(f.binding.status(f.h.seed.sessionId)).dispatchMode, 'paused');
   assert.equal(value(f.binding.status(f.h.seed.sessionId)).unknownEffectIds.length, 1);
   assert.equal(f.executed.echo, 1);
+  const state = value(value(f.binding.session(h.seed.sessionId)).runtime.read(h.seed.sessionId));
+  assert.equal(state.budget.requestCount, 1);
+  assert.equal(state.budget.reservations.length, 1, 'the unknown effect does not release its budget');
+  assert.equal(control.requests[0].model, f.requests[0].model);
+
+  const retryControl = await fixture(); t.after(() => retryControl.close()); retryControl.mode.value = 'failure';
+  retryControl.ctx.on('agent/request-error', async () => { retryControl.mode.value = 'reply'; return { kind: 'retry' }; });
+  await retryControl.ordinary();
+  assert.equal(retryControl.requests.length, 2, 'the native retry policy reaches the provider when unbound');
+
+  const retry = await fixture({ harness: harness({ budget: { maxRequests: 1, maxConcurrentRequests: 1 } }) });
+  t.after(() => retry.close()); retry.mode.value = 'failure';
+  let retriesRequested = 0;
+  retry.ctx.on('agent/request-error', async () => {
+    retriesRequested++;
+    retry.mode.value = 'reply';
+    return { kind: 'retry' };
+  });
+  value(await retry.binding.step(retry.h.seed.sessionId));
+  assert.equal(retriesRequested, 1);
+  assert.equal(retry.requests.length, 1, 'the retry was stopped before the provider');
 });
 
 function toolRequest(h) {
@@ -263,7 +290,7 @@ function toolRequest(h) {
       graphRef: null, targetIds: [], assetRef: null, previousSnapshot: null, deliveryGuarantee: 'none' } } } };
 }
 nativeTest('cp2: committed tool effect traverses the actual native policy and result pipeline', async t => {
-  const h = harness(), f = await fixture({ harness: h, request: toolRequest(h), denyTool: 'host_echo' });
+  const h = harness(), f = await fixture({ harness: h, request: toolRequest(h), denyTool: 'host_echo', overrideToolDecision: true });
   t.after(() => f.close());
   value(await f.binding.step(h.seed.sessionId));
   const s = value(f.binding.session(h.seed.sessionId)), state = value(s.runtime.read(h.seed.sessionId));

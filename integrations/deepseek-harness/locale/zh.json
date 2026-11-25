@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "EvoFence 会话绑定",
+    "description": "当 profile 提供 evofenceRuntime 服务时，把 DSH 的 agent 会话绑定到 EvoFence 内核日志：原生会话保留自己的模型、指令与工具，工具调用、模型请求和结果纳入 EvoFence 的策略与证据链。未提供该服务时插件以空闲模式加载：不接管任何会话，任何 agent 的工具表里都不会出现 evofence_ 工具。被接管的会话可调用 evofence_status 与 evofence_continue；evofence_pause、evofence_resume、evofence_reconcile、evofence_evaluate 只注册给宿主，不暴露给模型。原生 agent 必须在会话输出预算内设置 maxTokens，EvoFence 才会派发；未确认的原生结果不会被自动重放。关闭该插件即停止全部拦截，普通 DSH 会话不受影响。"
+  }
+}

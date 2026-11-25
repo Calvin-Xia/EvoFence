@@ -7,6 +7,8 @@ import { join, dirname, basename } from 'node:path';
 import { canonical, storeOk } from '../dist/kernel/store/index.js';
 import { fixture, unwrap } from './l4-evo-eval-fixtures.test.js';
 import { revisionDigest } from '../dist/learning/assets/index.js';
+import { statistics } from '../dist/evaluation/evolution/statistics.js';
+import { judge } from '../dist/evaluation/evolution/judgement.js';
 
 test('real offline measurements: fresh Node process runs actual coding artifacts/private checks; no unseen claim', t => {
   const f = fixture({ n: 6, confirmatory: false, budget: false });
@@ -83,4 +85,20 @@ test('statistics use stratified paired SE/MVE, 10000 draws, BCa and the frozen f
   assert.equal(s.exactMcNemarP, 2 ** -47); assert.ok(s.scoreNullSe > 0); assert.equal(s.bcaMvePositive, true);
   const g = fixture(); g.plan.bootstrapSeed = 999; const r = g.register(); g.populate(r); const other = g.analysis(unwrap(g.evaluate(r)));
   assert.notEqual(other.statistics.bootstrapDigest, s.bootstrapDigest); assert.equal(other.statistics.delta, s.delta);
+});
+
+test('frozen midpoint power continues sampling on the 19 vs 3 discordant negative control', () => {
+  const pairs = Array.from({ length: 80 }, (_, i) => ({
+    sample: { repoId: `repo-${i}`, stratum: 'fixture' },
+    control: { success: Number(i >= 19 && i < 22), usageComplete: true },
+    treatment: { success: Number(i < 19), usageComplete: true },
+  }));
+  const digest = { digest: () => 'fixture-digest' };
+  const stats = statistics(pairs, 0.15, 7, 100, 160, digest);
+  assert.deepEqual([stats.n, stats.n01, stats.n10], [80, 19, 3]);
+  assert.ok(Math.abs(stats.conditionalPower - 0.2254) < 0.0001, stats.conditionalPower);
+  const plan = { stopping: { futilityN: 80, confirmatoryN: 160, futilityThreshold: 0.2 },
+    evidenceKind: 'unseen', partition: 'held-out', plannedN: 160 };
+  const result = judge({ plan, budgetAuthorized: true, t0Approved: true }, { cellStatus: 'complete' }, stats, pairs, false);
+  assert.equal(result.continueSampling, true);
 });

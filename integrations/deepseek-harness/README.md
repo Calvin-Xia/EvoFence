@@ -1,65 +1,69 @@
 # EvoFence native session binding for DeepSeek Harness
 
-This integration binds the existing DSH agent/session to the EvoFence session service. It reuses the host model, instructions, ToolRuntime and transcript. Kernel policy, reservations, claims and independent evaluation remain in the injected runtime ports.
+This integration binds an existing DSH agent/session to the EvoFence session service. It reuses the host model, instructions, ToolRuntime and transcript. Kernel policy, reservations, claims and independent evaluation remain in the injected runtime ports.
 
-The user selected version decision A: follow the locally exercised DSH **0.2.0-rc.2**. Both `engines.dsh` and the `@deepseek-ai/dsh-*` peer dependencies (`@deepseek-ai/dsh-agent`, `@deepseek-ai/dsh-session-projection`, `@deepseek-ai/dsh-tools`, alongside `@deepseek-ai/cordis`) align with that runtime, while `engines.node` matches root `>=22.13.0`. The former **0.1.7-rc.1** pin and read-only ledger tools are historical behavior; their Profile installation evidence does not establish compatibility of this native binding.
+The bundle accepts DSH **`>=0.2.2-rc.5`**. Run the DSH host with Node **24.9.0 or newer**. DSH reads `engines.dsh` from the package manifest and refuses an older host before it imports plugin code, including later prereleases in that comparison. The bundle uses the services injected by Cordis, so its npm manifest needs no DSH SDK peers. Activation also checks for the agents, guarded tool execution and session projection services.
+
+## Requirements
+
+- A profile service named `evofenceRuntime` provides the `DshComposition`: helpers, ports, session seeds, tool policy and observation callback. Nothing in DSH supplies it. The plugin declares it as a **required injection**, so without a provider the bundle row exists but applies nothing — no hooks, no tools, no restrictions.
+- A provider is not included here. Its design — seed construction, budget mapping, subagent scope and acceptance checks — is [docs/dsh-provider-design.md](../../docs/dsh-provider-design.md).
+- The governed native agent must expose a bounded `maxTokens` that fits the session output budget. EvoFence refuses dispatch rather than substituting a limit for the user's model options.
+- Subagents are not governed: the binding attaches one native agent session, so a governed turn that spawns a DSH subagent leaves the child's model requests and tool calls outside this journal.
+- Install from the linked checkout (see Composition). The package is private and scoped `@local`, so the registry path is not the supported route.
 
 ## Composition
 
-Build the repository with `npm run build`. The plugin entrypoint (`index.js`) imports `'evofence/hosts/dsh'` (with a checkout fallback to `../../dist/hosts/dsh/index.js` when loaded directly from the source tree without `node_modules/evofence`). The retained `evofence@0.5.1` dependency remains pinned to the root package version.
+Run `npm run build` from the repository root, then link `./integrations/deepseek-harness` into the DSH Profile. The linked entrypoint uses the checkout's `dist/hosts/dsh/index.js` so it loads the host adapter built from the same sources as the bundle.
 
-The Cordis plugin exports `evofence-cordis-runtime`, injects `['tools', 'agents', 'sessionProjections']`, and treats `evofenceRuntime` as an **optional** service (`ctx.get('evofenceRuntime')` / `ctx.evofenceRuntime`):
+The retained `evofence@0.5.1` dependency matches the root manifest. Use the linked checkout for this adapter revision.
 
-- When `evofenceRuntime` is supplied, it is validated against the `DshComposition` contract in [types.ts](../../src/hosts/dsh/types.ts) (including exact host `version`, `helpers`, `ports`, `sessionFor`, `allowTool`, and `onObservation`).
-- When `evofenceRuntime` is absent, `apply(ctx)` falls back to `createDefaultDshComposition()` — an in-memory composition with zero `better-sqlite3` dependency whose default `sessionFor` returns `null` so non-delegated host sessions continue unaffected without blocking activation.
+The Cordis plugin is the `evofence-cordis-runtime` entry: it exports that plugin `name`, injects `['tools', 'agents', 'sessionProjections', 'evofenceRuntime']`, and requires `evofenceRuntime` as an **injected** service. Cordis applies a plugin only after every injected service exists, so load order is the host's job: a provider bundle that loads after this one activates the binding at that moment, and a profile with no provider never applies it.
+
+- The supplied `evofenceRuntime` must report a Running host `version` inside the bundle range. The service supplies the helpers, ports, session seeds, tool policy and observation callback in `DshComposition`. [Composition contract](../../src/hosts/dsh/types.ts)
+- `createDefaultDshComposition()` remains the in-memory base (zero `better-sqlite3` dependency, zero credentials) for tests and for a provider that wants to extend it; its default `sessionFor` returns `null`, so a provider that does not override it governs nothing. It is no longer an activation fallback.
 
 `DshComposition` fields in [types.ts](../../src/hosts/dsh/types.ts):
 
-- Exact host `version`, native message/tool/schema helpers and the existing session-service ports, excluding `host`.
+- Running host `version`, native message/tool/schema helpers and the existing session-service ports, excluding `host`.
 - `sessionFor(agent)`: an explicit kernel seed with `sessionId === agent.id === agent.session.id`; return `null` for sessions not delegated to EvoFence. Supply the same seed when reopening the journal.
-- `allowTool(effect, execution)`: the kernel request permission input, composed with the host's existing tool policies and enforced monotonically via `ctx.tools.guard` when available.
+- `allowTool(effect, execution)` supplies the kernel's tool permission. `ctx.tools.guard` checks the exact execution after native policies run.
 - `usageSource` and `onObservation`: explicit usage provenance and metadata-only observation delivery.
-- `maxPreSteps` / `allowMultiStepToolLoop`: optional bound for multi-step tool-calling turns (defaults to `1`, where implicit extra loop steps are rejected).
 
-The entry performs no backend or credential discovery and launches no CLI subprocess. `cordis.patch.yml` declares `id: evofence-cordis-runtime` and `name: '@local/evofence-deepseek-harness'` to match `index.js`. `evofence/hosts/dsh` also exports `createDshDelegationBinding` and `createDefaultDshComposition`.
+The entry performs no backend or credential discovery and launches no CLI subprocess. `cordis.patch.yml` declares `id: evofence-cordis-runtime` and `name: '@local/evofence-deepseek-harness'` to match `index.js`. `evofence/hosts/dsh` also exports `createDefaultDshComposition`.
 
-## Native operations
+## Tool surface
 
-| Tool | Behavior |
-| --- | --- |
-| `evofence_status` | This caller's kernel state, binding health and unknown-effect/usage issue identifiers. |
-| `evofence_continue` | Queue one admitted round on the same native agent after its current turn and any active operation settle. |
-| `evofence_pause` | Pause evolution dispatch while ordinary native work remains available (restricted from model schemas via `ctx.tools.restrict`). |
-| `evofence_resume` | Explicit manifest re-admission and epoch advance; does not replay unknown actions (restricted from model schemas via `ctx.tools.restrict`). |
-| `evofence_reconcile` | Resolve confirmed receipts and preserve unknown outcomes (restricted from model schemas via `ctx.tools.restrict`). |
-| `evofence_evaluate` | Invoke the registered independent task evaluator (restricted from model schemas via `ctx.tools.restrict`). Tool completion alone cannot pass a task. |
+Six tools exist. Registrations stay unconditional so a native direct dispatch outside a model step can still execute them; visibility is scoped per Agent instead. A session this binding does not own restricts all six, and a governed one restricts the admin four, so an unbound session never sees them in its schema.
 
-ToolRuntime supplies the exact live caller. Native session creation/resume, pre-step, monotonic tool guard (`ctx.tools.guard`), tool policy/result and transcript events feed the binding. The `evofenceNative` session projection and transcript reconstruction preserve receipts, usage rows, idempotency keys, and projected `boardLinks` across native `resume`. The native board is read-only here: an owner must map to an existing kernel claim; this binding never creates or acquires native board ownership.
+| Tool | Availability | Behavior |
+| --- | --- | --- |
+| `evofence_status` | bound, model-visible | This caller's kernel state, binding health and unknown-effect/usage issue identifiers. |
+| `evofence_continue` | bound, model-visible | Queue one admitted round on the same native agent after its current turn and any active operation settle. |
+| `evofence_pause` | bound, withheld from this agent's view | Pause evolution dispatch while ordinary native work remains available (`ctx.tools.restrict` denies it to this Agent; a host call from another scope can still invoke it). |
+| `evofence_resume` | bound, withheld from this agent's view | Explicit manifest re-admission and epoch advance; does not replay unknown actions. |
+| `evofence_reconcile` | bound, withheld from this agent's view | Resolve confirmed receipts and preserve unknown outcomes. |
+| `evofence_evaluate` | bound, withheld from this agent's view | Invoke the registered independent task evaluator. Tool completion alone cannot pass a task. |
+
+ToolRuntime supplies the exact live caller. A `host.tool` effect uses one native batch entry and requires a result with the same call ID. Native reopen reconstructs host state from the kernel journal, native transcript and session metadata. Use the SQLite event store or provide a durable `EventStore.sessionMetadata` implementation to retain board mappings and host receipts across processes. An owner on the native task board must map to an existing kernel claim.
 
 ## Failure, recovery and usage
 
 Hook loss, callback/runtime errors and plugin teardown refuse further evolution and attempt a journal pause. An earlier host `tools/pre-execute` denial without tool dispatch does not trigger a false hook-coverage fault. A pause-store failure remains visible as `pauseError` while local refusal stays armed. The plugin removes its own registrations; it does not cancel or dispose ordinary host work. Native reopen uses the same session id and requires explicit re-admission. Unknown actions remain unknown across reopen and reconciliation.
 
-Invocation identity uses the durable native settlement sequence. Token counters preserve the host's disjoint uncached/cache-read/cache-write/output semantics; missing counters and absent USD/invoice values remain `null`. Duplicate invocation rows are checked, and the runtime retains reservations when cost is unknown. By default (`maxPreSteps = 1`), a kernel model effect admits one native pre-step and implicit extra loop steps are rejected; callers may configure `maxPreSteps` or `allowMultiStepToolLoop` for bounded tool turns. SDK/provider retries within that step are not a proven budget bound; multiple observed invocations beyond `maxPreSteps` degrade the binding without being collapsed into one reservation.
+Invocation identity uses the durable native settlement sequence. Token counters preserve uncached input, cache reads, cache writes and output. For usage, missing counters and absent USD/invoice values remain `null`. The runtime retains reservations when cost is unknown. Each model effect admits one native request, so implicit extra loop steps are rejected. The session binding also denies DSH loop retries before the provider runs. The provider's own transport retry behavior is outside DSH's request hook.
 
-This integration implements `host.agent`, `host.tool` (with cancellable `AbortSignal`), scoped native cancellation, and exports `createDshDelegationBinding` for `host.delegate`. Cancellation does not establish long-running tool, parent/child or provider billing guarantees. Restart reconciliation does not infer an external side effect from a transcript.
+The `0.2.2-rc.5` bundle supports `host.agent`, `host.tool` and scoped native cancellation. The earlier rc.2 Team delegation path is not part of this revision: DSH rc.5 routes those operations through its Subagent service, which this binding does not govern.
 
-## Evidence scripts (local generation, not shipped)
+## Native verification
 
-From the repository root:
+Point `EVOFENCE_DSH_PACKAGE_ROOT` at the installed `@deepseek-ai/dsh` package directory. The session suite exercises the required native interfaces on that SDK.
 
 ```sh
-node integrations/deepseek-harness/evidence/revalidate-native.mjs
-node integrations/deepseek-harness/evidence/negative-controls.mjs
-node integrations/deepseek-harness/evidence/verify-lane.mjs
+npm run build
+node --test test/l3-dsh-session.test.js test/dsh-adaptation-fixes.test.js
 ```
 
-The scripts write their output under `.evofence/out/dsh-evidence/` — **not** into this integration
-directory. The JSON copies kept under `evidence/` are historical snapshots: they are gitignored, and
-their recorded `sourceSha256` values no longer match the current working tree, so treat them as a
-record of an earlier run rather than as evidence you can reproduce from this checkout. Re-running a
-script refreshes local output; it does not update those copies.
+The suites use real Cordis, AgentLoop, ToolRuntime and projections with a synthetic LLM and in-memory persistence; they need the host package on disk, so CI skips them when it is absent.
 
-The first script re-executes the existing native probe. The second temporarily mutates two owned source files, requires red tests, restores their exact bytes and requires green tests. The third records every required gate and two consecutive lane test runs.
-
-The evidence uses real Cordis, AgentLoop, ToolRuntime, projections and native resume, with synthetic LLM and memory persistence fixtures. Provider-live, native disk/crash and installed Profile compatibility remain unverified. See [L3-DSH-REPORT.md](L3-DSH-REPORT.md) for checkpoint evidence, the version decision, all 13 retained unknowns and integration diff scope.
+What the checked-in evidence does and does not cover is tracked in [VERSION-MATRIX.md](VERSION-MATRIX.md): the recorded native trace pins **0.2.0-rc.2**, the bundle floor is **0.2.2-rc.5**, and no live paid model request has been recorded at any version.

@@ -260,14 +260,21 @@ export class Ledger {
   // One read transaction so verification and the summaries observe the same ledger
   // state even while an evolution run appends events from another process. Event
   // payloads are not parsed when the chain is invalid.
-  readSnapshot(): LedgerSnapshot {
+  readSnapshot(options?: { readonly verifyProjection: boolean }): LedgerSnapshot {
     this.#assertSchemaReady();
     return this.db.transaction(() => {
-      const integrity = this.verify();
+      const records = listEventRecords(this.db);
+      const integrity = verifyChain(records);
+      const generations = this.generations();
+      const projectionIntegrity = options?.verifyProjection && integrity.valid
+        ? verifyProjectionConsistency(records, generations, this.db.prepare<StateValueRow>('SELECT value FROM state WHERE key = ?')
+          .get(ACTIVE_GENERATION_STATE_KEY)?.value ?? null)
+        : undefined;
       return {
         integrity,
-        events: integrity.valid ? this.events() : [],
-        generations: this.generations(),
+        ...(projectionIntegrity === undefined ? {} : { projectionIntegrity }),
+        events: integrity.valid && projectionIntegrity?.valid !== false ? this.events() : [],
+        generations,
       };
     })();
   }

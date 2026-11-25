@@ -22,6 +22,7 @@ test('cp1 ranking is byte-identical across repeats and candidate permutations wi
 
 test('DoD1 qualification rejects unverified and metadata-mismatched experience before material reads', () => {
   const f = fixture(), valid = f.add('valid'), staged = f.stage(f.revision('unverified'));
+  const promoted = f.promote(f.stage(f.revision('promoted-only')));
   const validated = f.stage(f.revision('validated'));
   f.decide('candidate', validated, f.evaluation(validated));
   const mixed = f.retrieve();
@@ -34,7 +35,11 @@ test('DoD1 qualification rejects unverified and metadata-mismatched experience b
     { scope: { ...f.input.context.scope, writeResources: [] } }]) {
     const input = { ...f.input, context: { ...f.input.context, ...edit } };
     const value = unwrap(retrieveContext(input, f.ports));
-    if (Object.hasOwn(edit, 'scope')) assert.equal(value.mode, 'candidate'); // A smaller scope remains eligible.
+    if (Object.hasOwn(edit, 'scope')) {
+      assert.equal(value.mode, 'base');
+      assert.equal(value.cost.materialReads, 0);
+      assert.equal(unwrap(qualification(f.input.registry, valid.candidate.asset, input.context)).eligible, true);
+    }
     else {
       assert.equal(value.mode, 'base'); assert.equal(value.cost.materialReads, 0);
       assert.ok(value.attribution.find(a => a.asset.assetId === valid.candidate.asset.assetId).reasons.includes('EFK_ASSET_SCOPE_DENIED'));
@@ -47,14 +52,19 @@ test('DoD1 qualification rejects unverified and metadata-mismatched experience b
     baseInputs: { ...f.input.baseInputs, contractRef: { ...f.input.baseInputs.contractRef, digest: hash(canonical(taskContract)) } } }, f.ports));
   assert.equal(widened.mode, 'base');
   assert.ok(widened.attribution.every(a => a.reasons.includes('EFK_ASSET_SCOPE_DENIED')));
-  assert.equal(unwrap(qualification(f.input.registry, valid.candidate.asset, f.input.context)).usable, false);
+  assert.equal(unwrap(qualification(f.input.registry, valid.candidate.asset, f.input.context)).usable, true);
+  assert.equal(unwrap(qualification(f.input.registry, promoted.candidate.asset, f.input.context)).usable, false);
+  assert.equal(mixed.attribution.find(a => a.asset.assetId === 'promoted-only').retrieved, false);
+  const implicitHydration = unwrap(retrieveContext({ ...f.input, materials: undefined }, f.ports));
+  assert.equal(implicitHydration.mode, 'base');
+  assert.equal(implicitHydration.cost.materialReads, 0);
 });
 
 test('cp1 equal-cost revisions use the newer exact revision without a latest lookup', () => {
   const f = fixture(); f.add('versioned', 'same');
   const second = f.revision('versioned', 'same'); second.candidate.asset.revision = 2;
   second.candidate.asset.digest = revisionDigest(second, f.ports.digest);
-  f.promote(f.stage(second)); f.input.budget.maxAssets = 1;
+  f.qualify(f.stage(second)); f.input.budget.maxAssets = 1;
   assert.equal(f.retrieve().candidate.assets[0].revision, 2);
 });
 

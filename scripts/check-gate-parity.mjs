@@ -16,6 +16,7 @@
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parse } from 'yaml';
 
 /** `npm run a && npm run b && npm test` -> ['a', 'b', 'test']. */
 export function scriptsIn(command) {
@@ -27,11 +28,22 @@ export function scriptsIn(command) {
     .map((match) => match[1]);
 }
 
-/** Names of the npm scripts a workflow executes through `run: npm ...`. */
-export function workflowScripts(workflowText) {
+function unconditional(condition) {
+  return condition === undefined || condition === true || condition === '${{ true }}';
+}
+
+/** Count unconditional, required npm steps in the executing job and before publishing. */
+export function workflowScripts(job, publish = false) {
   const found = new Set();
-  for (const match of workflowText.matchAll(/run:\s*npm (?:run )?([\w:-]+)/g)) found.add(match[1]);
-  for (const match of workflowText.matchAll(/run:\s*(npm (?:run )?[\w:-]+)/g)) found.add(scriptsIn(match[1])[0]);
+  if (!unconditional(job?.if) || !Array.isArray(job?.steps)) return found;
+  for (const step of job.steps) {
+    const command = typeof step?.run === 'string' ? step.run.trim() : '';
+    if (publish && /\bnpm\s+publish\b/.test(command)) break;
+    if (!unconditional(step?.if) || (step?.['continue-on-error'] !== undefined && step['continue-on-error'] !== false)) continue;
+    if (/^npm (?:run )?[\w:-]+(?:[ \t]*&&[ \t]*npm (?:run )?[\w:-]+)*$/.test(command)) {
+      for (const script of scriptsIn(command)) found.add(script);
+    }
+  }
   return found;
 }
 
@@ -47,15 +59,21 @@ export function gateParityProblems({ pkg, ci, publish }) {
   const checkScripts = scriptsIn(pkg?.scripts?.check ?? '');
   if (checkScripts.length === 0) problems.push('package.json#scripts.check does not name any npm script');
   const requiredScripts = [...new Set([...checkScripts, ...SHARED_WORKFLOW_GATES])];
-  for (const [file, workflow] of [['ci.yml', ci], ['publish.yml', publish]]) {
-    const runs = workflowScripts(workflow ?? '');
+  for (const [file, workflow, jobName] of [['ci.yml', ci, 'test'], ['publish.yml', publish, 'publish']]) {
+    let job;
+    try { job = parse(workflow ?? '')?.jobs?.[jobName]; }
+    catch {
+      problems.push(`.github/workflows/${file} is invalid YAML`);
+      continue;
+    }
+    const runs = workflowScripts(job, jobName === 'publish');
     for (const name of requiredScripts) {
       if (!runs.has(name)) {
         const source = checkScripts.includes(name) ? 'check' : 'CI/publish gate';
         problems.push(`${source} runs "${name}" but .github/workflows/${file} never executes it`);
       }
     }
-    if (!/timeout-minutes:\s*\d+/m.test(workflow ?? '')) {
+    if (!Number.isSafeInteger(job?.['timeout-minutes']) || job['timeout-minutes'] < 1) {
       problems.push(`.github/workflows/${file} declares no job timeout-minutes`);
     }
   }

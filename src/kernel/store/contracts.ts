@@ -191,6 +191,11 @@ export interface EventStore {
   dispatchEffect(sessionId: string, input: DispatchInput): StoreResult<AppendOutcome>;
   applyReceipt(sessionId: string, input: ReceiptInput): StoreResult<ReceiptOutcome>;
   reconcileEffect(sessionId: string, input: ReceiptInput): StoreResult<ReceiptOutcome>;
+  /** Host-private recovery bytes. They have no authority to advance the journal or dispatch an effect. */
+  readonly sessionMetadata?: {
+    read(sessionId: string, namespace: string): StoreResult<string | null>;
+    write(sessionId: string, namespace: string, bytes: string): StoreResult<void>;
+  };
 }
 
 // --- SnapshotStore ----------------------------------------------------------------------------

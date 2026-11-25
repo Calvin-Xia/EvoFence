@@ -98,15 +98,12 @@ export function statistics(pairs: readonly Pair[], mve: number, seed: number, re
   const discordant = n01 + n10;
   let probability = 2 ** -discordant, tail = probability;
   for (let k = 1; k <= Math.min(n01, n10); k++) { probability *= (discordant - k + 1) / k; tail += probability; }
-  const rawVar = Math.max(0, pi - delta * delta);
-  const pairVar = se > 0 ? n * se * se : rawVar;
+  // METRICS §7.6 projects the observed paired discordance onto the planned final N.
   const conditionalPower = plannedN <= 0 || (pi === 0 && se === 0)
     ? null
     : n >= plannedN
       ? (se > 0 ? ((delta - mve) / se >= 1.960 ? 1 : 0) : (delta > mve ? 1 : 0))
-      : pairVar > 0
-        ? normalCdf(Math.sqrt(plannedN / (plannedN - n)) * ((delta - mve) / Math.sqrt(pairVar / plannedN) - 1.960))
-        : (delta > mve ? 1 : 0);
+      : 1 - normalCdf(1.960 - (delta - mve) / Math.sqrt(pi / plannedN));
   return { n, n01, n10, delta, se, zMve: se > 0 ? (delta - mve) / se : null, bca95,
     conditionalPower, bootstrapDigest,
     exactMcNemarP: Math.min(1, 2 * tail), scoreNullSe: pi >= Math.abs(mve) ? Math.sqrt((pi - mve * mve) / n) : null,

@@ -2,11 +2,13 @@ import path from 'node:path';
 import { mkdir } from 'node:fs/promises';
 import { canonical } from '../kernel/store/identity.js';
 import { storeFail, storeOk } from '../kernel/store/contracts.js';
+import { projectOutbox } from '../kernel/store/outbox.js';
+import { consumeDispatch, ownsDispatch } from '../runtime/host-port/dispatch-ownership.js';
 import { checkScope, changesBetween, writerAdmission, sameBase } from '../runtime/workspace/rules.js';
 import type { AuthorizedEffect, ArtifactRef, StoreResult, WorkspaceBase, WorkspaceFiles, WorkspaceOutcome } from '../runtime/workspace/types.js';
 import type { ApplicationRecord, WorkspaceOptions } from './types.js';
 import { atomicJSON, ioError, json, exists } from './io.js';
-import { acquireLock, recoveryLock, releaseLock } from './lock.js';
+import { abandonedWriter, acquireLock, recoveryLock, releaseLock } from './lock.js';
 import { applicationKey } from './artifacts.js';
 import { finish, outcome, recordPath } from './receipts.js';
 import { knownSuccessor } from './observations.js';
@@ -21,8 +23,15 @@ export function transactionOperations(options: WorkspaceOptions, instance: strin
     const committed = exported.value.effects.find(e => e.effectId === effect.effectId);
     if (canonical(committed) !== canonical(effect)) return storeFail('EFK_AUTHORITY_DENIED', 'workspace effect is not the exact committed intention');
     if (exported.value.epoch !== effect.binding.epoch) return storeFail('EFK_LEASE_STALE', 'workspace effect belongs to an old session epoch');
-    return exported;
+    const outbox = projectOutbox(exported.value.events,
+      new Map(exported.value.effects.map(e => [e.effectId, e])), new Map(exported.value.receipts.map(r => [r.receiptId, r])));
+    if (!outbox.ok) return outbox;
+    const entry = outbox.value.entries.find(e => e.effectId === effect.effectId);
+    if (entry === undefined) return storeFail('EFK_CLAIM_CONFLICT', 'workspace effect has no committed outbox entry', [effect.effectId]);
+    const dispatch = exported.value.events.find(e => e.type === 'effect.dispatched' && e.payload.effectId === effect.effectId);
+    return storeOk({ revision: exported.value.revision, epoch: exported.value.epoch, entry, dispatch });
   }
+  const retry = (id: string) => storeFail('EFK_EFFECT_NON_IDEMPOTENT_RETRY', 'claimed workspace effect must reconcile before any new write', [id]);
   async function fence(authorized: AuthorizedEffect): Promise<StoreResult<void>> {
     const lease = authorized.effect.leases.find(l => l.resourceId === driver.resourceId)!;
     const file = path.join(driver.controlDir, 'fence.json');
@@ -39,23 +48,25 @@ export function transactionOperations(options: WorkspaceOptions, instance: strin
     plan: (current: WorkspaceBase) => Promise<TargetPlan>): Promise<StoreResult<WorkspaceOutcome>> {
     const admitted = writerAdmission(authorized, driver.workspaceId, driver.resourceId, clock.now());
     if (!admitted.ok) return admitted;
-    const linked = journal(authorized);
-    if (!linked.ok) return linked;
     const { effect } = authorized, key = applicationKey(effect.binding.sessionId, effect.effectId);
-    const projected = store.outbox(effect.binding.sessionId);
-    if (!projected.ok) return projected;
-    const entry = projected.value.entries.find(e => e.effectId === effect.effectId)!;
-    const dispatchedEvent = linked.value.events.find(e => e.type === 'effect.dispatched' && e.payload.effectId === effect.effectId);
-    const callerDispatched = entry.state === 'dispatched' && !await exists(recordPath(options, key))
-      && dispatchedEvent !== undefined && !dispatchedEvent.causedBy.startsWith('wc:');
-    if (entry.state !== 'intended' && !callerDispatched) {
-      return storeFail('EFK_EFFECT_NON_IDEMPOTENT_RETRY', 'claimed workspace effect must reconcile, never reapply', [effect.effectId]);
-    }
     const lock = await acquireLock(driver.controlDir, 'writer.lock', instance, key);
-    if (!lock.ok) return lock;
+    if (!lock.ok) {
+      if (await abandonedWriter(driver.controlDir, key)) {
+        const prior = journal(authorized);
+        if (!prior.ok) return prior;
+        if (prior.value.entry.state !== 'intended') return retry(effect.effectId);
+      }
+      return lock;
+    }
     active.add(key);
     let record: ApplicationRecord | null = null, release = true;
     try {
+      if (await exists(recordPath(options, key))) return retry(effect.effectId);
+      const linked = journal(authorized);
+      if (!linked.ok) return linked;
+      const callerDispatched = linked.value.entry.state === 'dispatched' && linked.value.dispatch !== undefined
+        && ownsDispatch(authorized, linked.value.dispatch);
+      if (linked.value.entry.state !== 'intended' && !callerDispatched) return retry(effect.effectId);
       const before = await driver.current();
       if (before.workspaceId !== driver.workspaceId) return storeFail('EFK_ARTIFACT_BINDING_MISMATCH', 'integration workspace identity changed');
       const target = await plan(before);
@@ -66,11 +77,23 @@ export function transactionOperations(options: WorkspaceOptions, instance: strin
         const permitted = checkScope(scope, c.path, 'write', options.resourcePaths); if (!permitted.ok) return permitted;
       }
       const fenced = await fence(authorized); if (!fenced.ok) return fenced;
-      if (!callerDispatched) {
-        const fresh = journal(authorized); if (!fresh.ok) return fresh;
+      const fresh = journal(authorized); if (!fresh.ok) return fresh;
+      const liveBeforeClaim = writerAdmission(authorized, driver.workspaceId, driver.resourceId, clock.now());
+      if (!liveBeforeClaim.ok) return liveBeforeClaim;
+      let dispatchId: string;
+      if (callerDispatched) {
+        const dispatch = fresh.value.dispatch;
+        if (fresh.value.entry.state !== 'dispatched' || dispatch === undefined || !consumeDispatch(authorized, dispatch)) {
+          return retry(effect.effectId);
+        }
+        dispatchId = dispatch.eventId;
+      } else {
+        if (fresh.value.entry.state !== 'intended') return retry(effect.effectId);
+        dispatchId = `wc:${key.slice(0, 48)}`;
         const claimed = store.dispatchEffect(effect.binding.sessionId, { expectedRevision: fresh.value.revision,
-          epoch: fresh.value.epoch, effectId: effect.effectId, claimId: `wc:${key.slice(0, 48)}` });
+          epoch: fresh.value.epoch, effectId: effect.effectId, claimId: dispatchId });
         if (!claimed.ok) return claimed;
+        if (claimed.value.disposition !== 'committed') return retry(effect.effectId);
       }
       release = false;
       await mkdir(path.join(driver.controlDir, 'applications'), { recursive: true });
@@ -84,6 +107,10 @@ export function transactionOperations(options: WorkspaceOptions, instance: strin
       // A lengthy prepare can outlive a lease or session epoch; check the live boundary again.
       const live = writerAdmission(authorized, driver.workspaceId, driver.resourceId, clock.now());
       const currentJournal = journal(authorized);
+      if (currentJournal.ok && (currentJournal.value.entry.state !== 'dispatched'
+        || currentJournal.value.dispatch?.eventId !== dispatchId)) {
+        return storeOk({ disposition: 'unknown', effectId: effect.effectId, observed: await driver.current() });
+      }
       if (!live.ok || !currentJournal.ok) {
         const failed = await finish(options, record, 'failed', !live.ok ? live.error : !currentJournal.ok ? currentJournal.error : null, false);
         release = failed.ok; return failed;

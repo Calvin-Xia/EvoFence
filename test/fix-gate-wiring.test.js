@@ -91,9 +91,12 @@ function budgetedCtx({ tokenLimit = null, costLimitMicros = null, observedTokens
       runId: 'run-guard',
       adapter: 'pi',
       config: {},
+      contract: { budgets: budgetLimits({ max_tokens: tokenLimit,
+        max_usd: costLimitMicros === null ? null : costLimitMicros / 1_000_000 }) },
+      limitIterations: 1, wallClockLimit: 60_000, deadlineAt: Date.now() + 60_000, canTerminateProcessTree: true,
       tokenLimit,
       costLimitMicros,
-      state: { observedTokens, observedCostMicros, costTotalUnknown: false },
+      state: { observedTokens, observedCostMicros, costTotalUnknown: false, failureCount: 0, noImprovementCount: 0 },
       outcome: {},
       adapterRunner: async () => {
         launches += 1;
@@ -176,6 +179,21 @@ test('runner-budgeted refuses before launching the adapter once the remaining al
   const usdBelowLimit = budgetedCtx({ costLimitMicros: USD_LIMIT_MICROS, observedCostMicros: USD_LIMIT_MICROS - 1 });
   await assert.rejects(runBudgetedAdapter(usdBelowLimit.ctx, budgetedOptions), /PROCEEDED-TO-ADAPTER/);
   assert.equal(usdBelowLimit.launches(), 1);
+});
+
+test('runner-budgeted refuses incomplete, unmetered, expired or unsupported runs before dispatch', async () => {
+  for (const [code, mutate] of [
+    ['GATE_INPUT_MISSING', ctx => { delete ctx.deadlineAt; }],
+    ['USD_USAGE_UNAVAILABLE', ctx => { ctx.state.costTotalUnknown = true; }],
+    ['UNSUPPORTED_TOKEN_BUDGET_PROCESS_CONTROL', ctx => { ctx.canTerminateProcessTree = false; }],
+    ['RESOURCE_EXHAUSTED', ctx => { ctx.deadlineAt = Date.now() - 1; }],
+    ['RESOURCE_EXHAUSTED', ctx => { ctx.state.failureCount = ctx.contract.budgets.max_failed_candidates; }],
+  ]) {
+    const fixture = budgetedCtx({ tokenLimit: 100, costLimitMicros: USD_LIMIT_MICROS });
+    mutate(fixture.ctx);
+    await assert.rejects(runBudgetedAdapter(fixture.ctx, budgetedOptions), { code });
+    assert.equal(fixture.launches(), 0);
+  }
 });
 
 test('the production token accounting refuses at the same threshold the budget gate judges', () => {

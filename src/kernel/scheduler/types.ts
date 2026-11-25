@@ -37,6 +37,8 @@ export interface Claim {
   readonly claimId: string;
   readonly binding: Binding;
   readonly claimedAt: Instant;
+  /** Deadline for a claim issued to an operation that declares no resources. */
+  readonly noLeaseDeadline?: Instant;
 }
 
 /**
@@ -173,6 +175,8 @@ export interface DispatchInput {
   readonly now: Instant;
   /** Lease TTL in milliseconds, added to `now`. */
   readonly leaseTtlMs: number;
+  /** Resource-free execution timeout. Pure scheduler callers may use the lease TTL. */
+  readonly claimTtlMs?: number;
   /** `GraphLimits.maxConcurrentAgents`: native sessions in flight. */
   readonly maxConcurrentAgents: number;
   /** Nesting depth of the subgraph being scheduled, and its cap (`GraphLimits.maxDepth`). */
@@ -202,6 +206,7 @@ export type StallReason =
   | 'reconcile-required'
   | 'cancellation-in-flight'
   | 'claim-without-lease'
+  | 'claim-expired'
   | 'lease-expired';
 
 export interface StallEntry {

@@ -252,7 +252,7 @@ The repository includes native integrations for Codex, Claude Code, OpenCode, Pi
 
 ### DeepSeek Harness Cordis plugin
 
-This repository includes the `evofence-cordis-runtime` Cordis plugin for DeepSeek Harness (pinned to `0.2.0-rc.2`; see [`integrations/deepseek-harness/README.md`](integrations/deepseek-harness/README.md)). Built on `evofence/hosts/dsh`, it binds an existing native DSH agent/session to the EvoFence session service without launching an EvoFence CLI subprocess or reading the local SQLite ledger (the legacy 0.1.x read-only `evofence_verify_ledger` and `evofence_recent_runs` tools have been removed). Build the repository first when loading the local bundle:
+The `evofence-cordis-runtime` Cordis plugin supports DeepSeek Harness `>=0.2.2-rc.5` and requires Node `>=24.9.0`. It uses `evofence/hosts/dsh` to bind a native DSH agent/session to the EvoFence session service. Build the checkout before linking the local bundle. [Integration guide](integrations/deepseek-harness/README.md)
 
 ```sh
 npm run build
@@ -261,7 +261,7 @@ dsh --profile web --dump-config
 dsh --profile web
 ```
 
-The plugin declares `tools`, `agents`, `sessionProjections`, and the runtime composition service `evofenceRuntime` (`DshComposition` contract in [`src/hosts/dsh/types.ts`](src/hosts/dsh/types.ts)), and registers the native session control tools `evofence_status`, `evofence_continue`, `evofence_pause`, `evofence_resume`, `evofence_reconcile`, and `evofence_evaluate`. Kernel policy, reservations, claims, and independent evaluation remain in the injected runtime ports. The Cordis API is still pre-stable; see the official [tool tutorial](https://deepseek-harness.github.io/deepseek-harness/en/develop/basic/tool) and [bundle guide](https://deepseek-harness.github.io/deepseek-harness/en/develop/basic/publish).
+The plugin requires `tools`, `agents`, and `sessionProjections`. It registers `evofence_status`, `evofence_continue`, `evofence_pause`, `evofence_resume`, `evofence_reconcile`, and `evofence_evaluate`. To bind a session, provide an `evofenceRuntime` composition and explicitly admit the agent through `sessionFor(agent)`. The composition supplies kernel policy, reservations, claims, and independent evaluation. [Composition contract](src/hosts/dsh/types.ts) · [DSH bundle guide](https://deepseek-harness.github.io/deepseek-harness/en/develop/basic/publish)
 
 Experiment manifest example:
 

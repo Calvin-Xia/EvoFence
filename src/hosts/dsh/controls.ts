@@ -1,28 +1,40 @@
 /** Native operations receive the exact ToolRuntime caller, not a caller-selected session id. */
 import { decode, fail } from '../../protocol/index.js';
 import { err, type ArtifactRef, type HostResult } from '../../runtime/host-port/index.js';
+import { agentRegistered } from './health.js';
 import type { DshBinding, NativeAgent, NativeContext, NativeExecution, NativeHelpers } from './types.js';
 
-export const RESTRICTED_CONTROL_TOOLS = [
+export const CONTROL_TOOLS = [
+  'evofence_status',
+  'evofence_continue',
   'evofence_pause',
   'evofence_resume',
   'evofence_reconcile',
   'evofence_evaluate',
 ] as const;
 
-export function restrictAdminControls(agent: NativeAgent): (() => void) | null {
+export const RESTRICTED_CONTROL_TOOLS = CONTROL_TOOLS.filter(
+  name => name !== 'evofence_status' && name !== 'evofence_continue',
+);
+
+/** Withhold a tool list from one Agent's view. The host keeps the capability for other callers. */
+export function restrictControlTools(agent: NativeAgent, deny: readonly string[]): (() => void) | null {
   const restrict = agent.ctx?.tools?.restrict;
   if (typeof restrict !== 'function') return null;
   try {
-    return restrict.call(agent.ctx!.tools, { deny: [...RESTRICTED_CONTROL_TOOLS] });
+    return restrict.call(agent.ctx!.tools, { deny: [...deny] });
   } catch {
     return null;
   }
 }
 
+export function restrictAdminControls(agent: NativeAgent): (() => void) | null {
+  return restrictControlTools(agent, RESTRICTED_CONTROL_TOOLS);
+}
+
 export function registerControls(ctx: NativeContext, helpers: NativeHelpers, binding: DshBinding): (() => void)[] {
   function caller(exec: NativeExecution): HostResult<string> {
-    if (exec.agent === undefined || ctx.agents.get(exec.agent.id) !== exec.agent) {
+    if (!agentRegistered(ctx, exec.agent)) {
       return err(fail('EFK_AUTHORITY_DENIED', 'EvoFence operation needs an exact live native caller'));
     }
     return { ok: true, value: exec.agent.id };
@@ -68,6 +80,10 @@ export function registerControls(ctx: NativeContext, helpers: NativeHelpers, bin
         return binding.evaluate(id, effectId);
       } },
   ];
+  // Registrations stay unconditional so a native direct dispatch outside a model step (a host
+  // surface calling a tool while the loop is idle) can still execute them. Visibility is scoped per
+  // Agent by the caller instead: an ungoverned session denies all six, a bound one denies the
+  // admin four and keeps status/continue executable.
   return operations.map(operation => ctx.tools.register(helpers.defineTool({ name: operation.name,
     description: operation.description, parameters: operation.parameters,
     output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },

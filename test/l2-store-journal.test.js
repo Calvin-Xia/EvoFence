@@ -73,7 +73,8 @@ function effect(effectId, over = {}) {
     inputRefs: [],
     deadline: 1000,
     kind: 'host.agent',
-    payload: { context: null, toolName: null, argumentsRef: null, graphRef: null, targetIds: [], assetRef: null, previousSnapshot: null, deliveryGuarantee: 'none' },
+    payload: { context: { inputRefs: [], maxTokens: 32, preserveHostResources: true, isolation: 'current' },
+      toolName: null, argumentsRef: null, graphRef: null, targetIds: [], assetRef: null, previousSnapshot: null, deliveryGuarantee: 'none' },
     ...over,
   };
 }

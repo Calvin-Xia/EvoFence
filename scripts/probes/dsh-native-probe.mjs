@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { expectedVersion, root, outputRoot, inspectInstallation, inspectDeclarations, inspectCliVersion, inspectHome, versionFailure, writeJson, refusePaidPath, loadNative, provenance, compareFrozenPi } from './dsh-probe-support.mjs';
+import { expectedRange as expectedVersion, packageRoot, root, outputRoot, inspectInstallation, inspectDeclarations, inspectCliVersion, inspectHome, versionFailure, writeJson, refusePaidPath, loadNative, provenance, compareFrozenPi } from './dsh-probe-support.mjs';
 const args = process.argv.slice(2);
 if (args.length === 1 && args[0] === '--help') { console.log('Usage: node scripts/probes/dsh-native-probe.mjs [--live]\nNative offline conformance with memory LLM/storage fixtures. --live is a compatibility alias for offline mode; it records a not-run refusal and never selects a provider/live mode.'); process.exit(0); }
 if (args.some(arg => arg !== '--live') || args.length > 1) { console.error('{"error":{"code":"PROBE_USAGE"}}'); process.exit(1); }
@@ -134,7 +134,7 @@ async function runNative(sdk) {
   stage='teardown';
 }
 const originalFetch=globalThis.fetch;globalThis.fetch=async()=>{throw new Error('Offline probe forbids network');};
-try{installation=inspectInstallation();cli=inspectCliVersion();home=await inspectHome(installation);source=provenance();declarations=inspectDeclarations(installation);record('version_admission',{expectedVersion,observedVersion:installation.version,cliVersion:cli.version});admissionError=versionFailure(installation,cli);if(admissionError)throw Object.assign(new Error('Version admission failed'),{code:admissionError});await runNative(await loadNative());}
+try{installation=inspectInstallation(packageRoot);cli=inspectCliVersion(packageRoot);home=await inspectHome(installation);source=provenance(expectedVersion);declarations=inspectDeclarations(installation);record('version_admission',{expectedVersion,observedVersion:installation.version,cliVersion:cli.version});admissionError=versionFailure(installation,cli,expectedVersion);if(admissionError)throw Object.assign(new Error('Version admission failed'),{code:admissionError});await runNative(await loadNative(packageRoot));}
 catch(error){const code=/^[A-Z][A-Z0-9_]+$/.test(error.code??'')?error.code:'PROBE_FAILURE';errors.push({code,stage,failedCheck:['ERR_ASSERTION','PROBE_TIMEOUT'].includes(code)?error.message.split('\n')[0]:null});record('probe_failure',errors.at(-1));}
 finally{releaseHold?.();for(const handle of [...handles].reverse()){try{await deadline(handle.dispose(),'dispose');}catch{errors.push({code:'PROBE_TEARDOWN_FAILED',stage:'teardown'});}}if(ctx){try{await deadline(ctx.fiber.dispose(),'context dispose');teardownCompleted=true;}catch{errors.push({code:'PROBE_CONTEXT_TEARDOWN_FAILED',stage:'teardown'});}}globalThis.fetch=originalFetch;}
 const capability=(names,limitation)=>({status:names.every(n=>checks[n])?'verified':'unknown',verificationStatus:names.every(n=>checks[n])?'verified-scoped-checks':'unverified',evidenceLevel:'native-runtime-with-memory-fixtures',checks:names,evidence:'offline-trace.json',limitation});
@@ -170,7 +170,7 @@ const matrix={
   sessionCustomEntries:unknown('Pi appendEntry/custom-entry disk reopen semantics not exercised on DSH; no absence inferred')
 };
 const checkpoints={cp1:!admissionError&&installation.available&&declarations.length&&declarations.every(item=>item.fileFound&&!item.symbolNotFound&&item.lines.length)?'passed':'failed',cp2:['nativeSessionCreated','cancelSignalsAndIdle','nativeResumeWithMemoryPersistence','projectionGapRejected'].every(n=>checks[n])?'passed':'failed',cp3:['usagePreserved','toolGateAndResults','sameIdImpostorRejected','staleAuthorityRejected'].every(n=>checks[n])?'passed':'failed'};
-const pinFailure=versionFailure(installation,cli);
+const pinFailure=versionFailure(installation,cli,expectedVersion);
 const capabilityStatusCounts=Object.values(matrix).reduce((counts,item)=>(counts[item.status]++,counts),{absent:0,partial:0,unknown:0,verified:0});
 const limitations=Object.entries(matrix).filter(([,item])=>item.status!=='verified').map(([capability,item])=>({capability,status:item.status,limitation:item.limitation}));
 const status=errors.length||Object.values(checkpoints).includes('failed')?'failed':'completed-with-limitations',recordedAt=new Date().toISOString();

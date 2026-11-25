@@ -39,7 +39,6 @@ const NATIVE_FILES = [
   'test/l3-pi-native.test.js',
   'test/l3-pi-delegation-native.test.js',
   'test/l3-dsh-session.test.js',
-  'test/l3-dsh-delegation.test.js',
 ];
 
 /** A `{ skip: reason }` option, `t.skip(...)`, `test.skip(...)` or `it.skip(...)`. */

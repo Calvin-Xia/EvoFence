@@ -51,6 +51,7 @@ export interface RunContext {
   limitIterations: number;
   wallClockLimit: number;
   deadlineAt: number;
+  canTerminateProcessTree: boolean;
   initialHashes: PolicyHashes;
   runId: string;
   ledger: Ledger;

@@ -80,7 +80,7 @@ export async function prepareRun(options: RunEvolutionOptions): Promise<RunConte
   }
   const canTerminateTree = (contract.budgets.max_tokens !== null || costLimitMicros !== null)
     ? await canTerminateProcessTree()
-    : true;
+    : false;
   if (contract.budgets.max_tokens !== null) {
     const processRefusal = checkProcessTree(
       contract.budgets.max_tokens,
@@ -194,6 +194,7 @@ export async function prepareRun(options: RunEvolutionOptions): Promise<RunConte
     limitIterations,
     wallClockLimit,
     deadlineAt,
+    canTerminateProcessTree: canTerminateTree,
     initialHashes,
     runId,
     ledger,

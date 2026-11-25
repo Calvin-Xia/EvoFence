@@ -1,4 +1,4 @@
-/** Structural seams of the pinned 0.2.0-rc.2 SDK, supplied by the Cordis composition. */
+/** Structural seams of the target DSH SDK, supplied by the Cordis composition. */
 import type { ErrorEnvelope } from '../../protocol/index.js';
 import type { ArtifactRef, BoardOwner, Effect, HostPort, HostResult, Receipt, Usage } from '../../runtime/host-port/index.js';
 import type { CreateSessionRequest, RuntimeState, SessionPorts, SessionService } from '../../runtime/session/index.js';
@@ -66,13 +66,23 @@ export interface NativeToolResult {
   readonly isError: boolean;
   readonly error?: { readonly message?: string; readonly info?: { readonly code?: string } };
 }
+export interface NativeToolBatch {
+  readonly agent: NativeAgent;
+  readonly calls: readonly { type: 'tool-call'; id: string; name: string; arguments: string }[];
+  readonly signal: AbortSignal;
+}
+export interface NativeToolBatchResult {
+  readonly results: readonly { callId: string; result: NativeToolResult }[];
+}
 export type PreTool = { kind: 'deny'; reason: string } | { kind: 'allow' } | { kind: 'cancel' } | { kind: 'ask'; reason: string };
 export type PreStep = { kind: 'reject' } | { kind: 'enter'; messages: unknown[]; startsRequestSeries?: true };
+export interface NativeRequestConfig { readonly maxTokens?: number }
 export interface NativeEvents {
   'agent/created': (payload: { agent: NativeAgent; source: string }) => Promise<void>;
   'agent/disposed': (payload: { agent: NativeAgent }) => void;
   'agent/status': (payload: { agent: NativeAgent; status: string }) => void;
   'agent/pre-step': (payload: { agent: NativeAgent; messages: unknown[]; turn: number; step: number; signal?: AbortSignal }, next: () => Promise<PreStep>) => Promise<PreStep>;
+  'agent/request': (payload: { agent: NativeAgent; turn: number }, next: () => Promise<NativeRequestConfig>) => Promise<NativeRequestConfig>;
   'tools/pre-execute': (exec: NativeExecution, next: () => Promise<PreTool>) => Promise<PreTool>;
   'tools/execute': (exec: NativeExecution, next: () => Promise<NativeToolResult>) => Promise<NativeToolResult>;
   'tools/result': (exec: NativeExecution, result: NativeToolResult) => void;
@@ -90,12 +100,13 @@ export interface ProjectionState { readonly hostSessionId: string; readonly last
 export interface NativeContext {
   on<K extends keyof NativeEvents>(event: K, callback: NativeEvents[K]): () => void;
   effect(execute: () => () => void, label: string): () => unknown;
+  /** Cordis logger. Optional so structural fixtures and older hosts remain valid. */
+  readonly logger?: { info(message: string): void; warn(message: string): void };
   readonly agents: { get(id: string): NativeAgent | undefined; list(): NativeAgent[] };
   readonly tools: {
     register(definition: unknown): () => void;
-    execute(exec: NativeExecution): Promise<NativeToolResult>;
-    guard?(guard: (exec: Readonly<NativeExecution>) => string | undefined): () => void;
-    restrict?(filter: { readonly allow?: readonly string[]; readonly deny?: readonly string[] }): () => void;
+    execute(batch: NativeToolBatch): Promise<NativeToolBatchResult>;
+    guard(guard: (exec: Readonly<NativeExecution>) => string | undefined): () => void;
   };
   readonly sessionProjections: {
     register(definition: {
@@ -104,7 +115,6 @@ export interface NativeContext {
       apply(state: ProjectionState & Record<string, unknown>, event: NativeEvent): ProjectionState & Record<string, unknown>;
       wire: { viewSchema: unknown; view(state: ProjectionState & Record<string, unknown>): ProjectionState };
     }): () => void;
-    stateOf?(session: NativeSession, key: string): (ProjectionState & Record<string, unknown>) | undefined;
   };
 }
 export interface NativeHelpers {
@@ -129,10 +139,6 @@ export interface DshComposition {
   /** A real host permission input, in addition to the host's existing waterfall policies. */
   allowTool(effect: Effect, exec: NativeExecution): Promise<HostResult<void>>;
   onObservation(observation: DshObservation): void;
-  /** Maximum pre-steps per admitted host.agent invocation; defaults to 1 (single-step guard). */
-  readonly maxPreSteps?: number;
-  /** Explicitly opt into bounded multi-step tool loops when maxPreSteps is unset. */
-  readonly allowMultiStepToolLoop?: boolean;
 }
 export interface BoardLink extends BoardOwner { readonly taskId: string; readonly ownerSessionId: string }
 export interface RunningEffect {
@@ -140,7 +146,9 @@ export interface RunningEffect {
   readonly fromSeq: number;
   readonly controller: AbortController;
   preSteps: number;
-  readonly toolGates: Set<string>;
+  requests: number;
+  readonly toolChecks: Set<string>;
+  readonly toolApprovals: WeakMap<Readonly<NativeExecution>, string>;
   readonly toolDispatched: Set<string>;
   readonly toolErrorResults: Set<string>;
   readonly toolResults: Set<string>;
@@ -152,7 +160,6 @@ export interface DshSession {
   readonly runtime: SessionService;
   readonly host: HostPort;
   readonly request: CreateSessionRequest;
-  readonly observations: DshObservation[];
   readonly boardLinks: Map<string, BoardLink>;
   readonly receipts: Map<string, Receipt>;
   readonly usages: Map<string, readonly Usage[]>;

@@ -15,16 +15,19 @@ export function validateRegistryHistory(snapshot: RegistrySnapshot,
     const revision = findRevision(snapshot, event.asset);
     if (event.sequence !== sequence || revision === undefined) return invalid();
     const prior: RegistrySnapshot = { revisions: staged, history };
+    const trial = event.decisionMode === 'trial';
+    if (trial ? event.trialExpiresAt === undefined || event.trialExpiresAt <= event.at
+      || event.expiresAt === null || event.expiresAt > event.trialExpiresAt : event.trialExpiresAt !== undefined) return invalid();
     if (event.state === 'staged') {
       if (staged.some(r => r.candidate.asset.assetId === event.asset.assetId && r.candidate.asset.revision === event.asset.revision) ||
-        event.evidenceRef !== null || event.context !== null || event.expiresAt !== null || event.at !== revision.createdAt ||
+        event.evidenceRef !== null || event.context !== null || event.expiresAt !== null || event.decisionMode !== undefined || event.at !== revision.createdAt ||
         !revision.candidate.dependencies.every(dep => findRevision(prior, dep) !== undefined)) return invalid();
       staged.push(revision);
     } else {
       if (event.evidenceRef === null || findRevision(prior, event.asset) === undefined) return invalid();
       if (event.state === 'revoked') {
         if (history.some(e => sameRevision(e.asset, event.asset) && e.state === 'revoked') ||
-          event.context !== null || event.expiresAt !== null) return invalid();
+          event.context !== null || event.expiresAt !== null || event.decisionMode !== undefined) return invalid();
         const evidence = readArtifact(event.evidenceRef, 'evaluator', event.at, ports.artifacts);
         if (!evidence.ok) return evidence;
         if (evidence.value.length === 0) return invalid();
@@ -35,7 +38,11 @@ export function validateRegistryHistory(snapshot: RegistrySnapshot,
         const transition = validateDecisionTransition(prior, event.asset, d.kind, event.state, event.evidenceRef);
         if (!transition.ok) return transition;
         if (d.outcome !== event.state || canonical(d.issuer) !== canonical(event.evidenceRef.producer) ||
-          (event.state === 'active' ? event.context === null || event.context.at !== event.at : event.context !== null)) return invalid();
+          (event.state === 'active' || trial ? event.context === null || event.context.at !== event.at : event.context !== null)) return invalid();
+        const predecessor = event.state === 'validated' ? undefined : history.findLast(e => sameRevision(e.asset, event.asset)
+          && e.state === (event.state === 'active' ? 'promoted' : 'validated'));
+        if (predecessor?.decisionMode === 'trial' && (!trial || event.trialExpiresAt! > predecessor.trialExpiresAt!
+          || canonical({ ...event.context, at: 0 }) !== canonical({ ...predecessor.context, at: 0 }))) return invalid();
       }
     }
     history.push(event);

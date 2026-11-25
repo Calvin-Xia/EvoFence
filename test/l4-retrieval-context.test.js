@@ -19,7 +19,7 @@ test('cp2 candidate reuses bounded context packet, audit and declared node input
   assert.equal(result.attribution[0].retrieved, true);
   assert.equal(result.attribution[0].disposition, 'pending');
   assert.equal(f.input.baseInputs.plan.inputRefs.length, 0);
-  assert.equal(f.input.registry.history.at(-1).state, 'promoted');
+  assert.equal(f.input.registry.history.at(-1).state, 'active');
   t.diagnostic(JSON.stringify({ evidenceLevel: 'synthetic-fixture', candidate, attribution: result.attribution, cost: result.cost }));
 });
 

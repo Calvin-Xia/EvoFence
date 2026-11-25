@@ -176,7 +176,7 @@ export function progress(input: ProgressInput): ProgressReport {
         nodeId: entry.nodeId,
         disposition: entry.disposition,
         reason: activity,
-        detail: `claim ${claim.claimId} (${entry.nodeId},${claim.binding.attemptOrdinal},${claim.binding.epoch}) holds no live lease at ${now}; reclaim explicitly, not counted as in-flight work`,
+        detail: `claim ${claim.claimId} (${entry.nodeId},${claim.binding.attemptOrdinal},${claim.binding.epoch}) ${activity === 'claim-expired' ? 'expired' : 'holds no live lease'} at ${now}; reclaim explicitly`,
         blockedBy: [entry.nodeId],
       });
     }

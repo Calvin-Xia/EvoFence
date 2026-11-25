@@ -56,9 +56,10 @@ function promote(ports: PromotionPorts, input: PromoteInput): StoreResult<Promot
     return storeFail('EFK_IDEMPOTENCY_COLLISION', 'EvaluationReceipt was consumed by another promotion');
   }
   const planned = decision(ports, state.registry, 'promotion', `promotion:${input.requestId}`, input.asset,
-    evaluationRef, null, input.ruleId, context, mode); if (!planned.ok) return planned;
+    evaluationRef, null, input.ruleId, context, mode, input.trialExpiresAt); if (!planned.ok) return planned;
   const record: PromotionRecord = { promotionId: input.requestId, requestDigest: ports.registry.digest.digest(canonical(input)),
-    mode: 'promotion', previous: pointer.value, asset: input.asset, evaluationRef, ruleId: input.ruleId,
+    mode: 'promotion', decisionMode: mode, ...(input.trialExpiresAt === undefined ? {} : { trialExpiresAt: input.trialExpiresAt }),
+    previous: pointer.value, asset: input.asset, evaluationRef, ruleId: input.ruleId,
     authorizationRef: allowed.value.authorizationRef, context, decisionRef: planned.value.ref,
     targetSnapshot: null, status: 'promoted', effect: null, hostReceipt: null, activation: null, activationRef: null, activationDecisionRef: null, error: null };
   const committed = commit(ports, journal, { ...state, registry: planned.value.registry,
@@ -99,7 +100,7 @@ function rollback(ports: PromotionPorts, input: RollbackInput): StoreResult<Prom
     return committed.ok ? storeOk(record) : committed;
   }
   const target = state.promotions.find(p => p.promotionId === input.targetPromotionId);
-  if (target === undefined || target.status !== 'active' || target.activation!.newSnapshot === null ||
+  if (target === undefined || target.status !== 'active' || target.decisionMode === 'trial' || target.activation!.newSnapshot === null ||
     target.previous.pointerId !== pointer.value.pointerId || target.context.hostSessionId !== pointer.value.hostSessionId ||
     canonical(target.context.scope) !== canonical(pointer.value.scope)) {
     return storeFail('EFK_ASSET_QUALIFICATION_INVALID', 'rollback target is not a confirmed snapshot of this pointer/session/scope');
@@ -158,7 +159,8 @@ export function createPromotionService(ports: PromotionPorts) {
           `stage:${revision.candidate.asset.assetId}:${revision.candidate.asset.revision}`);
       });
     },
-    validate(input: { readonly asset: AssetRef; readonly decisionRef: ArtifactRef; readonly context: QualificationContext; readonly mode?: DecisionMode }): Promise<StoreResult<PromotionState>> {
+    validate(input: { readonly asset: AssetRef; readonly decisionRef: ArtifactRef; readonly context: QualificationContext;
+      readonly mode?: DecisionMode; readonly trialExpiresAt?: number }): Promise<StoreResult<PromotionState>> {
       return serial(() => {
         const loaded = load(ports); if (!loaded.ok) return loaded;
         const context = { ...input.context, at: ports.clock.now() };
@@ -193,6 +195,7 @@ export function createPromotionService(ports: PromotionPorts) {
         const applied = loaded.value.state.promotions.filter(r => r.previous.pointerId === p.pointerId &&
           r.activation?.actualStatus === 'active' && canonical(r.activation.newSnapshot) === canonical(p.snapshot)).at(-1);
         if (applied?.status === 'applied-unqualified') return { ok: false, error: applied.error! };
+        if (applied?.status !== 'active' || applied.decisionMode !== 'confirmatory') continue;
         const q = qualification(loaded.value.state.registry, p.active, { ...context, at: ports.clock.now() }); if (!q.ok) return q;
         const snapshot = readArtifact(p.snapshot, 'asset-staging', ports.clock.now(), ports.registry.artifacts); if (!snapshot.ok) return snapshot;
         if (q.value.eligible) versions.push({ pointerId: p.pointerId, pointerVersion: p.version,

@@ -99,6 +99,15 @@ const assetRef = { protocol: ASSET_PROTOCOL, assetId: 'asset-1', revision: 1, di
 /** A schema-valid `Effect`. `payload` fields that do not apply to the kind stay null. */
 function effectOf(kind, options = {}) {
   const id = options.effectId ?? `effect-${kind}`;
+  const required = {
+    'host.agent': { context },
+    'host.tool': { toolName: 'read', argumentsRef: artifact() },
+    'host.delegate': { context, graphRef },
+    'host.cancel': { targetIds: ['target-1'] },
+    'host.activate': { assetRef, previousSnapshot: artifact() },
+    'host.reconcile': { targetIds: ['target-1'] },
+    'timer.wait': { targetIds: ['timer-1'] },
+  };
   const payload = {
     context: null,
     toolName: null,
@@ -108,6 +117,7 @@ function effectOf(kind, options = {}) {
     assetRef: null,
     previousSnapshot: null,
     deliveryGuarantee: 'none',
+    ...required[kind],
     ...options.payload,
   };
   return {

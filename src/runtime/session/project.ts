@@ -115,7 +115,7 @@ export function reduce(state: RuntimeState, event: Event): StoreResult<RuntimeSt
   const fairness: FairnessState = { deferStreak, dispatches };
   const scheduler = {
     revision: replayed.value.revision,
-    claims: active.map(e => claimFor(e.binding, asInstant(e.deadline))),
+    claims: active.map(e => claimFor(e.binding, asInstant(e.deadline), e.leases.length === 0 ? asInstant(e.deadline) : undefined)),
     leases: {
       grants: active.flatMap(e => e.leases.map(lease => ({ ...lease, expiresAt: asInstant(lease.expiresAt), mode: state.resourceModes[lease.resourceId] }))),
       nextFencingToken: Math.max(0, ...allLeases.map(l => l.fencingToken)) + 1,

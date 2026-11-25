@@ -21,6 +21,19 @@ export async function releaseLock(lock: WriterLock): Promise<void> {
   // The exact lock directory was acquired by this call; never delete the surrounding workspace.
   await rm(lock.directory, { recursive: true });
 }
+
+function ownerIsAlive(owner: Owner): boolean {
+  try { process.kill(owner.pid, 0); return true; }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ESRCH') return false; throw error; }
+}
+
+export async function abandonedWriter(control: string, key: string): Promise<boolean> {
+  try {
+    const owner = await json<Owner>(path.join(control, 'writer.lock', 'owner.json'));
+    return owner.key === key && !ownerIsAlive(owner);
+  } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false; throw error; }
+}
+
 /** A lock never expires itself. Recovery proves the original local owner is dead (or this idle instance). */
 export async function recoveryLock(control: string, instance: string, key: string, active: boolean): Promise<StoreResult<WriterLock>> {
   const directory = path.join(control, 'writer.lock');
@@ -32,10 +45,9 @@ export async function recoveryLock(control: string, instance: string, key: strin
     if (!await exists(ownerFile)) return storeFail('EFK_EFFECT_UNKNOWN', 'writer died before owner evidence; manual inspection required');
     const owner = await json<Owner>(ownerFile);
     if (owner.key !== key) return storeFail('EFK_CLAIM_CONFLICT', 'another application owns the integration writer');
-    let alive = true;
-    try { process.kill(owner.pid, 0); }
-    catch (e) { if ((e as NodeJS.ErrnoException).code === 'ESRCH') alive = false; else throw e; }
-    if (alive && (owner.instance !== instance || active)) return storeFail('EFK_CLAIM_CONFLICT', 'cannot reconcile a live integration writer');
+    if (ownerIsAlive(owner) && (owner.instance !== instance || active)) {
+      return storeFail('EFK_CLAIM_CONFLICT', 'cannot reconcile a live integration writer');
+    }
     await releaseLock({ directory, owner });
     return acquireLock(control, 'writer.lock', instance, key);
   } finally { await releaseLock(arbiter.value); }

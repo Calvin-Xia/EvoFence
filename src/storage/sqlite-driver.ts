@@ -29,6 +29,7 @@ export interface SqliteDatabase {
   exec(source: string): unknown;
   pragma(source: string): unknown;
   transaction<Args extends unknown[], Result>(fn: (...args: Args) => Result): (...args: Args) => Result;
+  readonly inTransaction: boolean;
   readonly open: boolean;
   close(): unknown;
 }
@@ -92,12 +93,22 @@ CREATE TABLE IF NOT EXISTS efk_snapshots (
   session_id TEXT PRIMARY KEY,
   snapshot_json TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS efk_session_metadata (
+  session_id TEXT NOT NULL REFERENCES efk_sessions(session_id),
+  namespace TEXT NOT NULL,
+  bytes TEXT NOT NULL,
+  PRIMARY KEY (session_id, namespace)
+);
 `;
 
-export function openSqliteDatabase(filename: string, options: SqliteOpenOptions = {}): SqliteDatabase {
+export function openSqliteConnection(filename: string, options: SqliteOpenOptions = {}): SqliteDatabase {
   const require = createRequire(import.meta.url);
   const Database = require('better-sqlite3') as SqliteFactory;
-  const db = new Database(filename, options);
+  return new Database(filename, options);
+}
+
+export function openSqliteDatabase(filename: string, options: SqliteOpenOptions = {}): SqliteDatabase {
+  const db = openSqliteConnection(filename, options);
   if (filename !== ':memory:' && !options.readonly) {
     db.pragma('journal_mode = WAL');
     db.pragma('synchronous = NORMAL');

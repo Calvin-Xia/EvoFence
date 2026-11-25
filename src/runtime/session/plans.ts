@@ -89,7 +89,7 @@ export function planRound(state: RuntimeState, seed: SessionSeed, plan: RoundPla
     : { ...schedulable, spec: { ...schedulable.spec, nodes: schedulable.spec.nodes.filter(n => !rejectedNodes.has(n.nodeId)) } };
   const round = dispatchRound({ graph: dispatchGraph, facts, state: state.scheduler, budget: state.budget,
     fairness: state.scheduler.fairness === undefined ? emptyFairness() : state.scheduler.fairness,
-    bindingFor: id => bindingFor(state, seed, id), ...plan });
+    bindingFor: id => bindingFor(state, seed, id), claimTtlMs: plan.effectTtlMs, ...plan });
   const events: EventDraft[] = [];
   const effects: Effect[] = [];
   for (const entry of frontier) {

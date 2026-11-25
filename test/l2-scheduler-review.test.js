@@ -12,16 +12,20 @@ const reportOf = (input, round) => scheduler.progress({
   graph: input.graph, facts: input.facts, state: round.state, now: input.now, round,
 });
 
-test('B1 — resource-free lease-less dispatches stay in-flight while resource-declaring missing leases stall', () => {
+test('B1 — resource-free dispatches stay in-flight until their deadline and missing declared leases stall', () => {
   const first = scheduler.dispatchRound(roundInput(plainSpec(), { maxConcurrentAgents: 3 }));
   assert.equal(reportOf(roundInput(plainSpec(), { maxConcurrentAgents: 3 }), first).status, 'dispatchable');
-  for (const now of [1000, 10_000_000]) {
+  for (const now of [1000, 1099]) {
     const input = roundInput(plainSpec(), { state: first.state, now, maxConcurrentAgents: 3 });
     const round = scheduler.dispatchRound(input);
     const report = reportOf(input, round);
     assert.equal(report.status, 'dispatchable');
     assert.deepEqual(report.stalls, []);
   }
+  const expired = roundInput(plainSpec(), { state: first.state, now: 1100 });
+  const expiredReport = reportOf(expired, scheduler.dispatchRound(expired));
+  assert.equal(expiredReport.status, 'stalled');
+  assert.ok(expiredReport.stalls.every(stall => stall.reason === 'claim-expired'));
   const resourced = scheduler.dispatchRound(roundInput(soloWriterSpec()));
   const unleased = { ...resourced.state, leases: scheduler.emptyLeaseTable() };
   const input = roundInput(soloWriterSpec(), { state: unleased, now: 1050 });
@@ -95,10 +99,11 @@ test('M1 — reclaim expires dead claims, preserves lease history and enables a 
   assert.equal(stale.state, next.state);
 });
 
-test('M1 — reclaim also retires claims that never held a lease', () => {
+test('M1 — reclaim retains resource-free claims until the same deadline used by progress', () => {
   assert.equal(typeof scheduler.reclaimExpiredClaims, 'function');
   const first = scheduler.dispatchRound(roundInput(plainSpec()));
-  const reclaimed = scheduler.reclaimExpiredClaims(first.state, 1000);
+  assert.equal(scheduler.reclaimExpiredClaims(first.state, 1099).state, first.state);
+  const reclaimed = scheduler.reclaimExpiredClaims(first.state, 1100);
   assert.equal(reclaimed.reclaimed.length, 2);
   assert.equal(reclaimed.state.claims.length, 0);
 });

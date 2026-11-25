@@ -405,14 +405,28 @@ test('2.2 qualification active vs promoted, cross-revision snapshot chain, and t
   const trialCandDec = env.makeDecision('candidate', trialRev, trialEval);
   denied(recordDecision(reg, { asset: trialRev.candidate.asset, decisionRef: trialCandDec, context: env.context, at: 20 }, env.registryPorts),
     'EFK_ASSET_QUALIFICATION_INVALID');
-  reg = unwrap(recordDecision(reg, { asset: trialRev.candidate.asset, decisionRef: trialCandDec, context: env.context, at: 20, mode: 'trial' }, env.registryPorts));
+  const trial = { mode: 'trial', trialExpiresAt: 30, context: env.context, at: 20, asset: trialRev.candidate.asset };
+  denied(recordDecision(reg, { ...trial, trialExpiresAt: undefined, decisionRef: trialCandDec }, env.registryPorts), 'EFK_SCHEMA_INVALID');
+  reg = unwrap(recordDecision(reg, { ...trial, decisionRef: trialCandDec }, env.registryPorts));
   assert.equal(globalState(reg, trialRev.candidate.asset), 'validated');
+  const trialPromotion = env.makeDecision('promotion', trialRev, trialEval);
+  denied(recordDecision(reg, { ...trial, trialExpiresAt: 40, decisionRef: trialPromotion }, env.registryPorts), 'EFK_ASSET_SCOPE_DENIED');
+  reg = unwrap(recordDecision(reg, { ...trial, decisionRef: trialPromotion }, env.registryPorts));
+  const trialActivation = env.makeActivationReceipt(trialRev, trialEval.ref, baseSnap, snap1);
+  reg = unwrap(recordDecision(reg, { ...trial, decisionRef: env.makeDecision('activation', trialRev, trialEval, trialActivation) }, env.registryPorts));
+  const persisted = JSON.parse(canonical(reg));
+  assert.equal(persisted.history.at(-1).decisionMode, 'trial');
+  assert.equal(persisted.history.at(-1).expiresAt, 30);
+  assert.equal(unwrap(qualification(persisted, trial.asset, env.context)).usable, false);
+  assert.equal(unwrap(qualification(persisted, trial.asset, { ...env.context, at: 29 }, undefined, 'trial')).usable, true);
+  assert.equal(unwrap(qualification(persisted, trial.asset, { ...env.context, at: 30 }, undefined, 'trial')).usable, false);
+  assert.equal(unwrap(qualification(persisted, trial.asset, { ...env.context, hostSessionId: 'other' }, undefined, 'trial')).usable, false);
 
   // CONFIRMATORY_LOOK cannot pass with unknown guardrail or exploratory verdict even under mode='trial'
   const badConfRev = env.buildRevision('bad-conf', 1, 'bad conf');
   reg = unwrap(stageRevision(reg, badConfRev, env.registryPorts));
   const badConfEval = env.makeEvaluation(badConfRev, {}, { look: 'CONFIRMATORY_LOOK', verdict: 'exploratory_only' });
-  denied(recordDecision(reg, { asset: badConfRev.candidate.asset, decisionRef: env.makeDecision('candidate', badConfRev, badConfEval), context: env.context, at: 20, mode: 'trial' }, env.registryPorts),
+  denied(recordDecision(reg, { asset: badConfRev.candidate.asset, decisionRef: env.makeDecision('candidate', badConfRev, badConfEval), context: env.context, at: 20, mode: 'trial', trialExpiresAt: 30 }, env.registryPorts),
     'EFK_ASSET_QUALIFICATION_INVALID');
 });
 
@@ -443,7 +457,7 @@ test('3.1 retrieval auto-hydrates materials, filters requireActive, ranks by rel
   // Auto-hydrate without supplying materials; requireActive filters out promoted-only entries
   const onlyActive = unwrap(retrieveContext({
     registry: reg, context: env.context, taskContract, role: 'executor', baseInputs,
-    requireActive: true, query: 'typescript compiler cache',
+    autoHydrate: true, query: 'typescript compiler cache',
     window,
     budget: { maxAssets: 2, maxAddedTokens: 500 },
   }, retrievalPorts));
@@ -474,7 +488,7 @@ test('3.1 retrieval auto-hydrates materials, filters requireActive, ranks by rel
 
   const afterFeedback = unwrap(retrieveContext({
     registry: reg, context: env.context, taskContract, role: 'executor', baseInputs,
-    requireActive: false, query: 'typescript compiler cache', feedback: reloaded,
+    autoHydrate: true, requireActive: false, query: 'typescript compiler cache', feedback: reloaded,
     window,
     budget: { maxAssets: 1, maxAddedTokens: 500 },
   }, retrievalPorts));
@@ -681,7 +695,7 @@ test('5.1 statistics fixes: bca95 with singleton-repo stratum, scoreNullSe |mve|
   const validNullSe = statistics(edgePiPairs, 0.25, 11, 500, 80, digest).scoreNullSe;
   assert.ok(Math.abs(validNullSe - Math.sqrt((0.25 - 0.25 * 0.25) / 40)) < 1e-12);
 
-  // 3) conditionalPower reflects cluster SE, delta^2, and interim conditioning vs final n >= plannedN
+  // 3) Frozen midpoint power depends on paired discordance, independently of the final cluster SE.
   // Compare two datasets with identical n=80, n01=32, n10=0 (delta=0.40, pi=0.40, mve=0.15, plannedN=160)
   const balancedRepos = Array.from({ length: 8 }, (_, r) =>
     Array.from({ length: 10 }, (__, i) => mkPair('s', `rb-${r}`, 0, i < 4 ? 1 : 0))).flat();
@@ -694,9 +708,8 @@ test('5.1 statistics fixes: bca95 with singleton-repo stratum, scoreNullSe |mve|
   const clusteredStats = statistics(clusteredRepos, 0.15, 13, 1000, 160, digest);
   assert.equal(unclusteredStats.delta, clusteredStats.delta);
   assert.ok(clusteredStats.se > unclusteredStats.se);
-  assert.ok(clusteredStats.conditionalPower < unclusteredStats.conditionalPower);
-  const expectedClusterPower = normalCdf(Math.sqrt(160 / (160 - 80)) *
-    ((clusteredStats.delta - 0.15) / Math.sqrt((80 * clusteredStats.se * clusteredStats.se) / 160) - 1.960));
+  assert.equal(clusteredStats.conditionalPower, unclusteredStats.conditionalPower);
+  const expectedClusterPower = 1 - normalCdf(1.960 - (0.4 - 0.15) / Math.sqrt(0.4 / 160));
   assert.ok(Math.abs(clusteredStats.conditionalPower - expectedClusterPower) < 1e-12);
   assert.equal(statistics(clusteredRepos, 0.15, 13, 1000, 0, digest).conditionalPower, null);
 });
@@ -820,7 +833,7 @@ test('6.1 createLearningLoop drives mining -> staging -> promotion -> active ret
     const { taskContract, baseInputs, window } = env.retrievalScaffold('resolve tsc-build cache failure');
     const ret = unwrap(loop.retrieve({
       context: env.context, taskContract, role: 'executor', baseInputs,
-      requireActive: true, query: 'tsc-build E_TSC cache', window,
+      autoHydrate: true, query: 'tsc-build E_TSC cache', window,
       budget: { maxAssets: 3, maxAddedTokens: 500 },
     }));
     assert.equal(ret.mode, 'candidate');

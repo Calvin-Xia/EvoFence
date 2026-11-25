@@ -15,26 +15,6 @@ import { fileURLToPath } from 'node:url';
 import { runProcess } from './process.js';
 import type { EnvironmentValues } from './process.js';
 
-/** Provider auth env vars explicitly passed through to configured agent adapters. */
-export const ADAPTER_AUTH_ENV_ALLOWLIST: readonly string[] = [
-  'OPENAI_API_KEY',
-  'CODEX_API_KEY',
-  'AZURE_OPENAI_API_KEY',
-  'ANTHROPIC_API_KEY',
-  'ANTHROPIC_AUTH_TOKEN',
-  'CLAUDE_CODE_OAUTH_TOKEN',
-  'CLAUDE_API_KEY',
-  'GEMINI_API_KEY',
-  'GOOGLE_API_KEY',
-  'DEEPSEEK_API_KEY',
-  'OPENROUTER_API_KEY',
-  'GROQ_API_KEY',
-  'MISTRAL_API_KEY',
-  'XAI_API_KEY',
-  'PI_API_KEY',
-  'PI_CODING_AGENT_KEY',
-  'OPENCODE_API_KEY',
-];
 import { EvoFenceError } from './exec/errors.js';
 import { claudeCodeArgs, codexArgs, openCodeArgs, piArgs } from './exec/adapter-args.js';
 import { createAdapterUsageMonitor } from './exec/adapter-monitor.js';
@@ -43,6 +23,31 @@ import { parseJsonLines } from './exec/adapter-events.js';
 import { createPiToolStrategyLog, readPiToolStrategySummary } from './exec/adapter-pi.js';
 import { checkAdapterIsolation, checkAdapterName } from './exec/preflight-policy.js';
 import type { AdapterName, AdapterRunResult, AdapterUsage, StopReason } from '../types/index.js';
+
+const USER_CONFIG_ENV = ['HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME'];
+const ADAPTER_ENV: Readonly<Record<AdapterName, readonly string[]>> = {
+  codex: ['CODEX_HOME', 'CODEX_API_KEY', 'OPENAI_API_KEY', 'OPENAI_BASE_URL'],
+  claude: ['CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_API_KEY', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL'],
+  pi: ['PI_CODING_AGENT_DIR', 'PI_API_KEY', 'PI_CODING_AGENT_KEY'],
+  opencode: ['OPENCODE_CONFIG_DIR', 'OPENCODE_API_KEY'],
+};
+const PROVIDER_ENV = new Map<string, readonly string[]>([
+  ['openai', ['OPENAI_API_KEY', 'OPENAI_BASE_URL']],
+  ['azure', ['AZURE_OPENAI_API_KEY']],
+  ['anthropic', ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL']],
+  ['google', ['GOOGLE_API_KEY', 'GEMINI_API_KEY']],
+  ['deepseek', ['DEEPSEEK_API_KEY']],
+  ['openrouter', ['OPENROUTER_API_KEY']],
+  ['groq', ['GROQ_API_KEY']],
+  ['mistral', ['MISTRAL_API_KEY']],
+  ['xai', ['XAI_API_KEY']],
+]);
+
+function adapterEnvironment(adapter: AdapterName, model: string | null | undefined): readonly string[] {
+  const provider = typeof model === 'string' && model.includes('/') ? model.split('/', 1)[0] : '';
+  const providerEnv = adapter === 'pi' || adapter === 'opencode' ? PROVIDER_ENV.get(provider) ?? [] : [];
+  return [...USER_CONFIG_ENV, ...ADAPTER_ENV[adapter], ...providerEnv];
+}
 
 export { claudeCodeArgs, piArgs } from './exec/adapter-args.js';
 export { createAdapterUsageMonitor } from './exec/adapter-monitor.js';
@@ -128,7 +133,8 @@ export async function runAgentAdapter({ name, command, model, agent, cwd, phase 
     timeoutMs,
     maxOutputBytes,
     env,
-    passEnv: ADAPTER_AUTH_ENV_ALLOWLIST,
+    passEnv: adapterEnvironment(adapterName, model),
+    restrictInheritedEnv: true,
     ...(usageMonitor ? {
       onChunk: (stream: 'stdout' | 'stderr', chunk: string) => stream === 'stdout' ? (usageMonitor.push(chunk) ?? undefined) : undefined,
       stopGraceMs: 0,

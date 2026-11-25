@@ -5,10 +5,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
+import { spawnSync } from 'node:child_process';
+import { createSqliteEventStore } from '../dist/storage/index.js';
 import {
+  DSH_HOST_VERSION,
+  DSH_HOST_RANGE,
+  isSupportedDshVersion,
   createDshBinding,
   createDefaultDshComposition,
-  createDshDelegationBinding,
 } from '../dist/hosts/dsh/index.js';
 import {
   name as pluginName,
@@ -19,6 +23,7 @@ import {
   resolvePackageRoot,
   provenance,
   inspectInstallation,
+  versionFailure,
   root as repoRoot,
 } from '../scripts/probes/dsh-probe-support.mjs';
 import {
@@ -131,7 +136,14 @@ function createMockHarness(options = {}) {
         registeredTools.set(def.name, def);
         return () => { registeredTools.delete(def.name); };
       },
-      execute: executeNativeTool,
+      async execute({ agent, signal, calls }) {
+        const results = [];
+        for (const { id, name, arguments: raw } of calls) {
+          const result = await executeNativeTool({ agent, signal, callId: id, name, arguments: JSON.parse(raw) });
+          results.push({ callId: id, result });
+        }
+        return { results };
+      },
       ...(options.omitGuard ? {} : {
         guard(fn) {
           guardHandlers.push(fn);
@@ -141,21 +153,11 @@ function createMockHarness(options = {}) {
           };
         },
       }),
-      ...(options.omitRestrict ? {} : {
-        restrict(filter) {
-          restrictedHistory.push(filter);
-          return () => {};
-        },
-      }),
     },
-    sessionProjections: {
+    sessionProjections: options.sessionProjections ?? {
       register(def) {
         projDef = def;
         return () => { projDef = null; };
-      },
-      stateOf(session, key) {
-        if (projDef && key !== projDef.key) return undefined;
-        return projStates.get(session);
       },
       snapshot(session) {
         const raw = projStates.get(session);
@@ -229,11 +231,13 @@ function createMockHarness(options = {}) {
         void (async () => {
           try {
             pushEvent(agent, { type: 'user/message', data: { message } });
-            await runWaterfall(
+            const pre = await runWaterfall(
               'agent/pre-step',
               { agent, messages: [message], turn: 1, step: 1 },
               async p => ({ kind: 'enter', messages: p.messages, startsRequestSeries: true }),
             );
+            if (pre.kind !== 'enter') return;
+            await runWaterfall('agent/request', { agent, turn: 1 }, async () => agent.options);
             if (options.onFollowup) {
               await options.onFollowup({ agent, message, pushEvent, executeNativeTool, runWaterfall, registeredTools });
             } else {
@@ -298,8 +302,8 @@ function createMockHarness(options = {}) {
 let nextTestSessionId = 1;
 
 function makeSeededComposition(overrides = {}) {
-  const { nodes, sessionId: customSessionId, sessionFor, ...compOverrides } = overrides;
-  const h = harness({ spec: graph({ nodes: nodes ?? [node('nA', { terminal: true })] }) });
+  const { nodes, sessionId: customSessionId, sessionFor, budget, store, ...compOverrides } = overrides;
+  const h = harness({ spec: graph({ nodes: nodes ?? [node('nA', { terminal: true })] }), budget });
   const sessionId = customSessionId ?? `dsh-fix-sess-${nextTestSessionId++}`;
   const seeded = {
     ...h.seed,
@@ -310,7 +314,7 @@ function makeSeededComposition(overrides = {}) {
   };
   const comp = createDefaultDshComposition({
     ports: {
-      store: h.ports.store,
+      store: store ?? h.ports.store,
       artifacts: h.ports.artifacts,
       policy: h.ports.policy,
       evaluator: h.ports.evaluator,
@@ -326,7 +330,7 @@ function makeSeededComposition(overrides = {}) {
 test('createDefaultDshComposition builds lightweight in-memory composition without SQLite', async () => {
   const require = createRequire(import.meta.url);
   const comp = createDefaultDshComposition();
-  assert.equal(comp.version, '0.2.0-rc.2');
+  assert.equal(comp.version, DSH_HOST_VERSION);
   assert.equal(typeof comp.ports.store.createSession, 'function');
   assert.equal(typeof comp.ports.artifacts.put, 'function');
   assert.equal(typeof comp.ports.policy.inspect, 'function');
@@ -357,11 +361,14 @@ test('createDefaultDshComposition builds lightweight in-memory composition witho
   assert.equal(resumedMatch.ok, true);
 });
 
-test('deepseek-harness plugin entrypoint makes evofenceRuntime optional and validates supplied runtimes', async () => {
+test('deepseek-harness plugin entrypoint requires evofenceRuntime and validates supplied runtimes', async () => {
   assert.equal(pluginName, 'evofence-cordis-runtime');
-  assert.deepEqual(pluginInject, ['tools', 'agents', 'sessionProjections']);
+  assert.deepEqual(pluginInject, ['tools', 'agents', 'sessionProjections', 'evofenceRuntime']);
 
-  const mock = createMockHarness();
+  const noRuntime = createMockHarness();
+  assert.throws(() => pluginApply(noRuntime.ctx), /requires an evofenceRuntime service/);
+
+  const mock = createMockHarness({ getRuntime: createDefaultDshComposition() });
   const binding = pluginApply(mock.ctx);
   assert.equal(typeof binding.attach, 'function');
   assert.equal(typeof binding.status, 'function');
@@ -371,12 +378,15 @@ test('deepseek-harness plugin entrypoint makes evofenceRuntime optional and vali
   const mockNull = createMockHarness({ getRuntime: null });
   assert.throws(() => pluginApply(mockNull.ctx), /valid DshComposition/);
 
-  const mockBadVersion = createMockHarness({ getRuntime: { ...createDefaultDshComposition(), version: '0.1.0' } });
-  assert.throws(() => pluginApply(mockBadVersion.ctx), /exact version 0\.2\.0-rc\.2/);
+  const mockBadVersion = createMockHarness({ getRuntime: { ...createDefaultDshComposition(), version: '0.2.0-rc.2' } });
+  assert.throws(() => pluginApply(mockBadVersion.ctx), { message: `DSH bundle requires ${DSH_HOST_RANGE}` });
 
-  const customComp = createDefaultDshComposition();
+  const { h, composition: customComp } = makeSeededComposition();
   const mockValid = createMockHarness({ getRuntime: customComp });
   const customBinding = pluginApply(mockValid.ctx);
+  const { agent } = mockValid.createMockAgent(h.seed.sessionId);
+  assert.equal(customBinding.attach(agent, 'start').ok, true);
+  assert.equal(customBinding.session(agent.id).value.agent, agent);
   customBinding.dispose();
 
   const pluginDir = path.join(repoRoot, 'integrations/deepseek-harness');
@@ -385,17 +395,17 @@ test('deepseek-harness plugin entrypoint makes evofenceRuntime optional and vali
   const patchYml = fs.readFileSync(path.join(pluginDir, 'cordis.patch.yml'), 'utf8');
   assert.match(patchYml, /id:\s*evofence-cordis-runtime/);
   const pkg = JSON.parse(fs.readFileSync(path.join(pluginDir, 'package.json'), 'utf8'));
-  assert.equal(pkg.engines?.node, '>=22.13.0');
-  assert.equal(pkg.engines?.dsh, '0.2.0-rc.2');
-  assert.equal(pkg.peerDependencies?.evofence, undefined);
+  assert.equal(pkg.engines?.node, '>=24.9.0');
+  assert.equal(pkg.engines?.dsh, DSH_HOST_RANGE);
+  assert.deepEqual(Object.keys(pkg.peerDependencies ?? {}), []);
 });
 
-test('dsh-probe-support resolves cross-platform package roots and reports exact version compatibility', async () => {
+test('dsh-probe-support resolves cross-platform package roots and reports the host version range', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'evofence-dsh-probe-'));
   try {
     const winPkg = path.join(tmp, 'win-appdata', 'npm', 'node_modules', '@deepseek-ai', 'dsh');
     fs.mkdirSync(winPkg, { recursive: true });
-    fs.writeFileSync(path.join(winPkg, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.2.0-rc.2' }));
+    fs.writeFileSync(path.join(winPkg, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: DSH_HOST_VERSION }));
 
     const resolvedWin = resolvePackageRoot(
       { APPDATA: path.join(tmp, 'win-appdata') },
@@ -406,7 +416,7 @@ test('dsh-probe-support resolves cross-platform package roots and reports exact 
 
     const linuxPkg = path.join(tmp, 'linux-prefix', 'lib', 'node_modules', '@deepseek-ai', 'dsh');
     fs.mkdirSync(linuxPkg, { recursive: true });
-    fs.writeFileSync(path.join(linuxPkg, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.2.0-rc.2' }));
+    fs.writeFileSync(path.join(linuxPkg, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: DSH_HOST_VERSION }));
 
     const resolvedLinux = resolvePackageRoot(
       { npm_config_prefix: path.join(tmp, 'linux-prefix') },
@@ -425,7 +435,7 @@ test('dsh-probe-support resolves cross-platform package roots and reports exact 
   }
 
   const prov = provenance();
-  assert.equal(prov.integrationGap.compatibleWithDeclaredExactVersions, true);
+  assert.equal(prov.integrationGap.compatibleWithDeclaredHostRange, true);
   assert.ok(Array.isArray(prov.drift.missingEvidenceFiles));
   assert.ok(!prov.drift.missingEvidenceFiles.some(file => String(file).includes('undefined')));
 
@@ -435,25 +445,52 @@ test('dsh-probe-support resolves cross-platform package roots and reports exact 
     const cordisMod = await import(pathToFileURL(req.resolve('@deepseek-ai/cordis')).href);
     const Context = cordisMod.Context ?? cordisMod.default;
     const ctx = new Context();
+    const tools = new Set();
     ctx.provide('tools', {
-      register: () => () => {},
+      register: definition => {
+        tools.add(definition.name);
+        return () => tools.delete(definition.name);
+      },
       preExecute: () => () => {},
+      async execute() { return { results: [] }; },
       guard: () => () => {},
       restrict: () => () => {},
     });
     ctx.provide('agents', { list: () => [], get: () => undefined, on: () => () => {} });
     ctx.provide('sessionProjections', { register: () => () => {}, snapshot: () => ({ values: {} }) });
+    ctx.provide('evofenceRuntime', createDefaultDshComposition());
     const plugin = await import(pathToFileURL(path.join(repoRoot, 'integrations/deepseek-harness/index.js')).href);
-    const cordisBinding = await ctx.plugin(plugin);
-    assert.ok(cordisBinding);
+    const cordisBinding = ctx.plugin(plugin);
+    await cordisBinding.await();
+    assert.ok(tools.has('evofence_status'));
+    assert.equal(tools.size, 6);
     await cordisBinding.dispose();
+    assert.equal(tools.size, 0);
   }
+});
+
+test('Cordis bundle and native discovery enforce the inclusive DSH host floor', () => {
+  assert.equal(DSH_HOST_RANGE, '>=0.2.2-rc.5');
+  for (const [version, admitted] of [
+    ['0.2.0-rc.2', false], ['0.2.1', false], ['0.2.2-rc', false], ['0.2.2-rc.4', false],
+    ['0.2.2-rc.05', false], ['0.2.2-rc.5', true], ['0.2.2-rc.5+build.1', true],
+    ['0.2.2-rc.6', true], ['0.2.2', true], ['0.2.3', true], ['0.2.3-alpha.2', true],
+    ['1.0.0-rc.1', true], ['0.3', false], ['latest', false],
+  ]) {
+    assert.equal(isSupportedDshVersion(version), admitted, version);
+    assert.equal(versionFailure({ available: true, version, packages: [{ version }] }, { version }),
+      admitted ? null : 'DSH_VERSION_MISMATCH', version);
+    const mock = createMockHarness({ getRuntime: createDefaultDshComposition({ version }) });
+    if (admitted) pluginApply(mock.ctx).dispose();
+    else assert.throws(() => pluginApply(mock.ctx), { message: `DSH bundle requires ${DSH_HOST_RANGE}` });
+  }
+  assert.throws(() => pluginApply(createMockHarness({ omitGuard: true, getRuntime: createDefaultDshComposition() }).ctx),
+    /requires native agents, guarded tools/);
 });
 
 test('tools.guard tolerates earlier tools/pre-execute denial and restricts admin controls only', async () => {
   const { h, composition } = makeSeededComposition();
   const mock = createMockHarness({
-    basePreTool: { kind: 'cancel' },
     async onFollowup({ agent, pushEvent, executeNativeTool }) {
       pushEvent(agent, { type: 'tool/call', data: { callId: 'call-pre-denied' } });
       await executeNativeTool({
@@ -471,6 +508,7 @@ test('tools.guard tolerates earlier tools/pre-execute denial and restricts admin
     },
   });
 
+  mock.on('tools/pre-execute', async () => ({ kind: 'cancel' }));
   const binding = createDshBinding(mock.ctx, composition);
   const { agent } = mock.createMockAgent(h.seed.sessionId);
   const attached = binding.attach(agent, 'start');
@@ -495,14 +533,150 @@ test('tools.guard tolerates earlier tools/pre-execute denial and restricts admin
   const state = s.runtime.read(h.seed.sessionId).value;
   assert.equal(Object.values(state.receipts)[0].status, 'completed');
   binding.dispose();
+  assert.equal(mock.guardHandlers.length, 0);
+  assert.equal(mock.registeredTools.size, 0);
+});
+
+test('control tools are withheld from sessions this binding does not own', async () => {
+  const { h, composition } = makeSeededComposition();
+  const mock = createMockHarness();
+  const binding = createDshBinding(mock.ctx, composition);
+  const seeded = mock.createMockAgent(h.seed.sessionId);
+  const ordinary = mock.createMockAgent('dsh-fix-ordinary-session');
+
+  assert.equal(mock.registeredTools.size, 6);
+  assert.equal(mock.restrictedHistory.length, 0);
+
+  // The seed names another session, so this one stays ungoverned: ordinary work continues, but
+  // the control surface must not appear in its schemas.
+  assert.equal(binding.attach(ordinary.agent, 'start').ok, false);
+  assert.deepEqual(mock.restrictedHistory[0], {
+    deny: ['evofence_status', 'evofence_continue', 'evofence_pause', 'evofence_resume', 'evofence_reconcile', 'evofence_evaluate'],
+  });
+
+  // A governed session keeps status/continue executable (including direct native dispatch
+  // outside a model step) and withholds only the admin four.
+  assert.equal(binding.attach(seeded.agent, 'start').ok, true);
+  assert.deepEqual(mock.restrictedHistory[1], {
+    deny: ['evofence_pause', 'evofence_resume', 'evofence_reconcile', 'evofence_evaluate'],
+  });
+  assert.equal(mock.restrictedHistory.length, 2);
+
+  binding.dispose();
+  assert.equal(mock.registeredTools.size, 0);
+});
+
+test('a transient attach failure retries on idle and then binds', async () => {
+  let ready = false;
+  let seed;
+  const { h, composition } = makeSeededComposition({
+    sessionFor: agent => (ready && seed !== undefined)
+      ? { ...seed, sessionId: agent.id }
+      : { ...(seed ?? {}), sessionId: `pending-${agent.id}` },
+  });
+  seed = h.seed;
+  const mock = createMockHarness();
+  const binding = createDshBinding(mock.ctx, composition);
+  const { agent } = mock.createMockAgent(h.seed.sessionId);
+
+  const failed = binding.attach(agent, 'start');
+  assert.equal(failed.ok, false);
+  assert.equal(mock.restrictedHistory.length, 1, 'a failed attach shields the session');
+  assert.equal(mock.restrictedHistory[0].deny.length, 6);
+
+  ready = true;
+  await mock.emitEvent('agent/status', { agent, status: 'idle' });
+  assert.equal(binding.session(agent.id).ok, true, 'the idle retry binds the same agent');
+  assert.deepEqual(mock.restrictedHistory.length, 2);
+  assert.deepEqual(mock.restrictedHistory[1], {
+    deny: ['evofence_pause', 'evofence_resume', 'evofence_reconcile', 'evofence_evaluate'],
+  });
+  binding.dispose();
+});
+
+test('a session the composition refuses is not retried on idle', async () => {
+  const { h, composition } = makeSeededComposition({ sessionFor: () => null });
+  const mock = createMockHarness();
+  const binding = createDshBinding(mock.ctx, composition);
+  const { agent } = mock.createMockAgent(h.seed.sessionId);
+
+  assert.equal(binding.attach(agent, 'start').ok, false);
+  const before = mock.restrictedHistory.length;
+  await mock.emitEvent('agent/status', { agent, status: 'idle' });
+  await mock.emitEvent('agent/status', { agent, status: 'idle' });
+  assert.equal(binding.session(agent.id).ok, false);
+  assert.equal(mock.restrictedHistory.length, before, 'a refused session is never probed again');
+  binding.dispose();
+});
+
+test('a failed session projection registration is observable, not silent', async () => {
+  const observed = [];
+  const { h, composition } = makeSeededComposition({ onObservation: observation => observed.push(observation) });
+  const failingRegistration = () => {
+    const disposer = () => {};
+    return Object.assign(disposer, {
+      then: (onFulfilled, onRejected) => Promise.reject(new Error('register failed')).then(onFulfilled, onRejected),
+    });
+  };
+  const mock = createMockHarness({
+    sessionProjections: { register: failingRegistration, snapshot: () => ({ values: {} }) },
+  });
+  const binding = createDshBinding(mock.ctx, composition);
+  const { agent } = mock.createMockAgent(h.seed.sessionId);
+  assert.equal(binding.attach(agent, 'start').ok, true);
+
+  const deadline = Date.now() + 1000;
+  while (!observed.some(o => o.type === 'projection/register-failed') && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  assert(observed.some(o => o.type === 'projection/register-failed' && o.isError === true),
+    'a rejected view registration reaches the bound session as an observation');
+  binding.dispose();
+});
+
+test('DSH tool guard preserves EvoFence denial when an outer policy returns allow', async () => {
+  let bodyCalls = 0;
+  let policyCalls = 0;
+  let result;
+  const { h, composition } = makeSeededComposition({
+    async allowTool() {
+      policyCalls++;
+      return { ok: false, error: { code: 'EFK_AUTHORITY_DENIED' } };
+    },
+  });
+  const mock = createMockHarness({
+    tools: { counter() { bodyCalls++; } },
+    async onFollowup({ agent, pushEvent, executeNativeTool }) {
+      pushEvent(agent, { type: 'tool/call', data: { callId: 'counter-call' } });
+      result = await executeNativeTool({
+        agent, callId: 'counter-call', name: 'counter', arguments: {}, signal: new AbortController().signal,
+      });
+      pushEvent(agent, { type: 'assistant/message', data: { usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 } } });
+      pushEvent(agent, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
+    },
+  });
+  mock.on('tools/pre-execute', async (_exec, next) => {
+    await next();
+    return { kind: 'allow' };
+  });
+  const binding = createDshBinding(mock.ctx, composition);
+  assert.ok(binding.attach(mock.createMockAgent(h.seed.sessionId).agent, 'start').ok);
+  assert.ok((await binding.step(h.seed.sessionId)).ok);
+  assert.equal(policyCalls, 1);
+  assert.equal(bodyCalls, 0);
+  assert.equal(result.isError, true);
+  assert.equal(binding.status(h.seed.sessionId).value.health, 'active');
+  binding.dispose();
 });
 
 test('evofence_continue works mid-turn during active host.agent execution and cleans up jobs', async () => {
   let activeTurnContinuationResult = null;
   let duplicateContinuationResult = null;
   let turnCount = 0;
+  const observed = [];
   const { h, composition } = makeSeededComposition({
     nodes: [node('nA', { terminal: true }), node('nB', { terminal: true })],
+    onObservation: observation => observed.push(observation),
   });
 
   const mock = createMockHarness({
@@ -552,6 +726,11 @@ test('evofence_continue works mid-turn during active host.agent execution and cl
     await new Promise(resolve => setTimeout(resolve, 10));
   }
   assert.equal(turnCount, 2);
+  while (!observed.some(o => o.type === 'continue/settled') && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert(observed.some(o => o.type === 'continue/settled' && o.isError === false),
+    'the queued continuation reports its own settlement');
   assert.equal(binding.status(h.seed.sessionId).value.health, 'active');
 
   const s = binding.session(h.seed.sessionId).value;
@@ -564,7 +743,7 @@ test('evofence_continue works mid-turn during active host.agent execution and cl
   binding.dispose();
 });
 
-test('maxPreSteps=1 rejects extra implicit steps while configurable maxPreSteps allows multi-step tool loop', async () => {
+test('DSH admits one model request and a tool continuation', async () => {
   const defaultCase = makeSeededComposition();
   let defaultSecondDecision = null;
   const mockDefault = createMockHarness({
@@ -600,9 +779,14 @@ test('maxPreSteps=1 rejects extra implicit steps while configurable maxPreSteps 
   assert.equal(b1.status(defaultCase.h.seed.sessionId).value.health, 'degraded');
   b1.dispose();
 
-  const multiCase = makeSeededComposition({ maxPreSteps: 3, allowMultiStepToolLoop: true });
+  const multiCase = makeSeededComposition({
+    budget: { maxRequests: 1, maxConcurrentRequests: 1 },
+  });
+  let providerCalls = 0;
+  let secondDecision;
   const mockMulti = createMockHarness({
     async onFollowup({ agent, pushEvent, executeNativeTool, runWaterfall }) {
+      providerCalls++;
       pushEvent(agent, { type: 'tool/call', data: { callId: 'call-m1' } });
       await executeNativeTool({
         callId: 'call-m1',
@@ -615,24 +799,12 @@ test('maxPreSteps=1 rejects extra implicit steps while configurable maxPreSteps 
         type: 'assistant/message',
         data: { turn: 1, step: 1, usage: { inputTokens: 20, outputTokens: 10, totalTokens: 30 } },
       });
-      const dec2 = await runWaterfall(
+      secondDecision = await runWaterfall(
         'agent/pre-step',
         { agent, messages: [], turn: 1, step: 2 },
         async p => ({ kind: 'enter', messages: p.messages, startsRequestSeries: true }),
       );
-      assert.equal(dec2.kind, 'enter');
-      pushEvent(agent, { type: 'tool/call', data: { callId: 'call-m2' } });
-      await executeNativeTool({
-        callId: 'call-m2',
-        name: 'host_echo',
-        arguments: { n: 2 },
-        agent,
-        signal: new AbortController().signal,
-      });
-      pushEvent(agent, {
-        type: 'assistant/message',
-        data: { turn: 1, step: 2, usage: { inputTokens: 30, outputTokens: 15, totalTokens: 45 } },
-      });
+      if (secondDecision.kind === 'enter') providerCalls++;
       pushEvent(agent, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
     },
   });
@@ -643,17 +815,37 @@ test('maxPreSteps=1 rejects extra implicit steps while configurable maxPreSteps 
   const s2 = b2.session(multiCase.h.seed.sessionId).value;
   const effId = Object.keys(s2.runtime.read(multiCase.h.seed.sessionId).value.effects)[0];
   const rec2 = Object.values(s2.runtime.read(multiCase.h.seed.sessionId).value.receipts)[0];
-  assert.equal(rec2.status, 'completed');
+  assert.equal(secondDecision.kind, 'reject');
+  assert.equal(providerCalls, 1);
+  assert.equal(rec2.status, 'unknown');
   assert.equal(rec2.usage.length, 1);
-  assert.equal(rec2.usage[0].inputUncached, 50);
-  assert.equal(rec2.usage[0].total, 75);
+  assert.equal(rec2.usage[0].inputUncached, 20);
+  assert.equal(rec2.usage[0].total, 30);
   const report = await s2.host.usage({ effectId: effId, requestIds: [] });
   assert.equal(report.ok, true);
-  assert.equal(report.value.usage.length, 2);
+  assert.equal(report.value.usage.length, 1);
   b2.dispose();
 });
 
-test('resume recovery restores receipts, usages, dispatched, and boardLinks without board conflict', async () => {
+test('a continuation queued by a replaced native agent cannot step its successor with the same id', async () => {
+  const { h, composition } = makeSeededComposition();
+  const mock = createMockHarness();
+  const binding = createDshBinding(mock.ctx, composition);
+  const first = mock.createMockAgent(h.seed.sessionId).agent;
+  assert.ok(binding.attach(first, 'start').ok);
+  first._beginRunning();
+  assert.ok(binding.continue(first.id).ok);
+  const second = mock.createMockAgent(first.id).agent;
+  assert.ok(binding.attach(second, 'resume').ok);
+  first._finishRunning();
+  const settled = await binding.settle(first.id);
+  assert.equal(settled.error.code, 'EFK_HOST_SESSION_MISMATCH');
+  assert.deepEqual(second.session.snapshotEvents(), []);
+  assert.equal(binding.status(first.id).value.health, 'active');
+  binding.dispose();
+});
+
+test('resume recovery restores receipts, usages, dispatched, and boardLinks without board conflict', async t => {
   const { h, composition } = makeSeededComposition();
   const mock1 = createMockHarness({
     async onFollowup({ agent, pushEvent, executeNativeTool }) {
@@ -690,14 +882,14 @@ test('resume recovery restores receipts, usages, dispatched, and boardLinks with
   };
   assert.equal(b1.projectBoard(h.seed.sessionId, link).ok, true);
   mock1.pushEvent(agent1, { type: 'user/message', data: { message: 'sync-snapshot' } });
-  const projBefore = mock1.projStates.get(agent1.session);
+  assert.equal(mock1.projStates.get(agent1.session).recovery, undefined, 'projection is reducer-owned');
   const savedEvents = agent1.session.snapshotEvents();
   s1.runtime.close(h.seed.sessionId);
   b1.dispose();
 
   const mock2 = createMockHarness();
   const b2 = createDshBinding(mock2.ctx, composition);
-  const { agent: agent2 } = mock2.createMockAgent(h.seed.sessionId, savedEvents, projBefore);
+  const { agent: agent2 } = mock2.createMockAgent(h.seed.sessionId, savedEvents);
   const reattached = b2.attach(agent2, 'resume');
   assert.equal(reattached.ok, true);
 
@@ -717,7 +909,12 @@ test('resume recovery restores receipts, usages, dispatched, and boardLinks with
   b2.dispose();
 
   // Also verify active-claim team/task boardLinks survive reopen and pass observe() without EFK_HOST_BOARD_AUTHORITY_CONFLICT
-  const { h: hB, composition: compB } = makeSeededComposition();
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'ef-dsh-recovery-'));
+  const filename = path.join(temp, 'd.db');
+  const digest = makeSeededComposition().composition.ports.digest;
+  let storeB = createSqliteEventStore({ filename, digest });
+  t.after(() => { storeB?.close(); fs.rmSync(temp, { recursive: true, force: true }); });
+  const { h: hB, composition: compB } = makeSeededComposition({ store: storeB });
   const mockB1 = createMockHarness({
     async onFollowup({ agent, pushEvent }) {
       pushEvent(agent, { type: 'assistant/message', data: { turn: 1, step: 1, usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 } } });
@@ -739,14 +936,28 @@ test('resume recovery restores receipts, usages, dispatched, and boardLinks with
     ownerSessionId: hB.seed.sessionId,
   }).ok, true);
   mockB1.pushEvent(aB1, { type: 'team/task', data: { task: { id: 'task-active', status: 'in_progress', ownerId: hB.seed.sessionId } } });
-  const projB = mockB1.projStates.get(aB1.session);
   const eventsB = aB1.session.snapshotEvents();
   sb1.runtime.close(hB.seed.sessionId);
   bb1.dispose();
+  storeB.close();
+  const program = `
+    import { createSqliteEventStore } from ${JSON.stringify(new URL('../dist/storage/index.js', import.meta.url).href)};
+    import {createHash} from 'node:crypto';
+    const digest = {digest: bytes => 'sha256:' + createHash('sha256').update(bytes).digest('hex')};
+    const db = createSqliteEventStore({filename: process.argv[1], digest});
+    try {
+      const metadata = db.sessionMetadata.read(process.argv[2], 'evofence-dsh-recovery-v1').value;
+      process.stdout.write(JSON.stringify(JSON.parse(metadata).boardLinks['task-active']));
+    } finally { db.close(); }
+  `;
+  const reopened = spawnSync(process.execPath, ['--input-type=module', '-e', program, filename, hB.seed.sessionId], { encoding: 'utf8' });
+  assert.equal(reopened.status, 0, reopened.stderr);
+  assert.equal(JSON.parse(reopened.stdout).ownerClaimId, activeClaim.claimId);
 
+  storeB = createSqliteEventStore({ filename, digest });
   const mockB2 = createMockHarness();
-  const bb2 = createDshBinding(mockB2.ctx, compB);
-  const { agent: aB2 } = mockB2.createMockAgent(hB.seed.sessionId, eventsB, projB);
+  const bb2 = createDshBinding(mockB2.ctx, { ...compB, ports: { ...compB.ports, store: storeB } });
+  const { agent: aB2 } = mockB2.createMockAgent(hB.seed.sessionId, eventsB);
   assert.equal(bb2.attach(aB2, 'resume').ok, true);
   const sb2 = bb2.session(hB.seed.sessionId).value;
   const obs = await sb2.host.observe(hB.seed.sessionId);
@@ -862,279 +1073,4 @@ test('port stores failed Receipt on invocationUsage conflict and wires AbortSign
   assert.ok(signalFromTool);
   assert.equal(signalFromTool.aborted, true);
   cb.dispose();
-});
-
-test('delegation handles empty child transcript, CAS retry, non-throwing tools/result, queued handoff, and stale inbox purge', async () => {
-  const { h, composition } = makeSeededComposition({ maxPreSteps: 2, allowMultiStepToolLoop: true });
-  const mock = createMockHarness();
-
-  const records = new Map();
-  let simulateFirstConflict = true;
-  let casConflictTriggered = false;
-  const delegationStore = {
-    get: key => ({ ok: true, value: records.get(key) ?? null }),
-    list: () => ({ ok: true, value: [...records.values()] }),
-    put(record, expectedRevision) {
-      const existing = records.get(record.key) ?? null;
-      const curRev = existing?.revision ?? null;
-      if (simulateFirstConflict && curRev !== null) {
-        simulateFirstConflict = false;
-        casConflictTriggered = true;
-        return { ok: false, error: { protocol: PROTOCOL, code: 'EFK_HOST_REVISION_CONFLICT', message: 'simulated race', retry: 'never', refs: [], visibility: 'internal' } };
-      }
-      if (curRev !== expectedRevision) {
-        return { ok: false, error: { protocol: PROTOCOL, code: 'EFK_HOST_REVISION_CONFLICT', message: 'revision mismatch', retry: 'never', refs: [], visibility: 'internal' } };
-      }
-      records.set(record.key, record);
-      return { ok: true, value: undefined };
-    },
-  };
-
-  const { agent: leadAgent } = mock.createMockAgent(h.seed.sessionId);
-  const { agent: childAgent, inboxNextTurn, inboxNextStep } = mock.createMockAgent('child-1', []);
-  inboxNextTurn.push({ id: 'stale-turn-msg', source: { kind: 'team-message', messageId: 'msg-stale-1' } });
-
-  let sendCount = 0;
-  let idleAfterQueue = false;
-  let holdSecondChild = false;
-  let releaseSecondWait = null;
-  let interrupted = false;
-  const baseBinding = createDshBinding(mock.ctx, composition);
-  assert.equal(baseBinding.attach(leadAgent, 'start').ok, true);
-  const leadSession = baseBinding.session(h.seed.sessionId).value;
-
-  const delCtx = {
-    ...mock.ctx,
-    agentTeams: {
-      tryMembership: agent => ({ root: leadAgent, id: 'team-1', role: agent.id === leadAgent.id ? 'lead' : 'teammate', name: agent.id }),
-      listMembers: () => [
-        { id: leadAgent.id, name: leadAgent.id, role: 'lead' },
-        { id: childAgent.id, name: childAgent.id, role: 'teammate' },
-      ],
-      spawnTeammate: async () => ({ member: { id: childAgent.id, name: childAgent.id, role: 'teammate' } }),
-      sendMessage: async (_caller, req) => {
-        sendCount += 1;
-        if (sendCount === 1) {
-          setTimeout(() => {
-            void (async () => {
-              await mock.runWaterfall(
-                'agent/pre-step',
-                { agent: childAgent, messages: [{ role: 'user', source: { kind: 'team-message', messageId: 'msg-del-1' }, content: [] }], turn: 1, step: 1 },
-                async p => ({ kind: 'enter', messages: p.messages, startsRequestSeries: true }),
-              );
-              mock.pushEvent(childAgent, {
-                type: 'user/message',
-                data: { source: { kind: 'team-message', messageId: 'msg-del-1' } },
-              });
-              mock.pushEvent(childAgent, {
-                type: 'assistant/message',
-                data: { turn: 1, step: 1, usage: { inputTokens: 8, outputTokens: 4, totalTokens: 12 } },
-              });
-              mock.pushEvent(childAgent, {
-                type: 'turn/end',
-                data: { turn: 1, reason: { kind: 'completed' } },
-              });
-              idleAfterQueue = true;
-            })();
-          }, 15);
-          return { messageId: 'msg-del-1', status: 'queued', target: req.target };
-        }
-        childAgent._beginRunning();
-        inboxNextStep.push({ id: 'msg-del-2-item', source: { kind: 'team-message', messageId: 'msg-del-2' } });
-        return { messageId: 'msg-del-2', status: 'queued', target: req.target };
-      },
-      waitForChange: async (_caller, _timeoutMs, signal) => {
-        if (!holdSecondChild) {
-          await new Promise(resolve => setTimeout(resolve, 25));
-          return { timedOut: false };
-        }
-        await new Promise(resolve => {
-          releaseSecondWait = resolve;
-          signal?.addEventListener('abort', () => resolve({ timedOut: false }), { once: true });
-        });
-        return { timedOut: false };
-      },
-      interrupt: (_caller, targetName) => {
-        interrupted = targetName === childAgent.id;
-        childAgent._finishRunning();
-        releaseSecondWait?.();
-        return { previousStatus: 'running' };
-      },
-      createTask: async () => ({ id: 'board-task-1', revision: 1 }),
-      updateTask: async () => ({}),
-    },
-  };
-
-  const makeDelEffect = (effId, idemKey) => ({
-    protocol: PROTOCOL,
-    effectId: effId,
-    authorityRef: h.seed.grants[0].grantId,
-    kind: 'host.delegate',
-    binding: {
-      sessionId: h.seed.sessionId,
-      hostSessionId: null,
-      graph: { digest: h.seed.graphRef.digest, graphId: h.seed.graph.spec.graphId, revision: h.seed.graph.spec.revision },
-      nodeId: 'nA',
-      attemptId: 'node0:a1:e1',
-      attemptOrdinal: 1,
-      epoch: 1,
-      baseDigest: null,
-    },
-    payload: {
-      argumentsRef: null,
-      assetRef: null,
-      context: { inputRefs: [], maxTokens: 1024, preserveHostResources: false, isolation: 'current' },
-      deliveryGuarantee: 'none',
-      graphRef: h.seed.graphRef,
-      previousSnapshot: null,
-      targetIds: [childAgent.id],
-      toolName: null,
-    },
-    inputRefs: [],
-    leases: [],
-    reservationRef: 'node0:a1:e1',
-    deadline: h.ports.clock.now() + 5000,
-    idempotencyKey: idemKey,
-  });
-
-  const delEffect1 = makeDelEffect('eff-del-1', 'idem-del-1');
-  const delEffect2 = makeDelEffect('eff-del-2', 'idem-del-2');
-
-  // Seed prior settled record for msg-stale-1 so admission auto-purges it cleanly on handoff
-  records.set('prior-stale', {
-    key: 'prior-stale',
-    revision: 1,
-    signature: 'prior',
-    effect: delEffect1,
-    parentId: h.seed.sessionId,
-    teamId: 'team-1',
-    claimId: 'claim-prior',
-    plan: {
-      target: { kind: 'existing', childId: childAgent.id },
-      child: { parentGrantId: h.seed.grants[0].grantId, scope: h.seed.grants[0].scope, budget: h.seed.grants[0].budget, depth: 1, purpose: 'delegate' },
-    },
-    grant: h.seed.grants[0],
-    phase: 'settled',
-    childId: childAgent.id,
-    childName: childAgent.id,
-    fromSeq: 0,
-    messageId: 'msg-stale-1',
-    taskId: null,
-    receipt: null,
-    usage: [],
-    preSteps: 0,
-    unconfirmed: false,
-    gatedCalls: [],
-    resultCalls: [],
-  });
-
-  let activeEffect = delEffect1;
-  const delPorts = {
-    base: leadSession.host,
-    composition,
-    store: delegationStore,
-    authority: () => ({ caller: leadAgent, grant: h.seed.grants[0] }),
-    readKernel: () => {
-      const baseState = leadSession.runtime.read(h.seed.sessionId).value;
-      return {
-        ok: true,
-        value: {
-          ...baseState,
-          effects: { ...baseState.effects, [activeEffect.effectId]: activeEffect },
-          outbox: {
-            ...baseState.outbox,
-            entries: [...baseState.outbox.entries, { effectId: activeEffect.effectId, state: 'dispatched' }],
-          },
-          scheduler: {
-            ...baseState.scheduler,
-            claims: [
-              ...baseState.scheduler.claims,
-              {
-                claimId: `claim-${activeEffect.effectId}`,
-                binding: activeEffect.binding,
-                nodeId: 'nA',
-                attemptId: activeEffect.binding.attemptId,
-              },
-            ],
-          },
-        },
-      };
-    },
-    plan: () => ({
-      ok: true,
-      value: {
-        target: { kind: 'existing', childId: childAgent.id },
-        child: {
-          grantId: 'child-grant-1',
-          scope: h.seed.grants[0].scope,
-          budget: { ...h.seed.grants[0].budget, maxRequests: 2 },
-          expiresAt: h.seed.grants[0].expiresAt,
-          remainingDepth: 1,
-          maxConcurrency: 1,
-        },
-      },
-    }),
-    allowChild: async () => ({ ok: true, value: undefined }),
-    snapshot: () => ({ ok: true, value: { id: childAgent.id, idle: holdSecondChild ? false : idleAfterQueue, events: childAgent.session.snapshotEvents() } }),
-    collect: () => ({ ok: true, value: [] }),
-    projectBoard: () => ({ ok: true, value: undefined }),
-  };
-
-  const delBinding = createDshDelegationBinding(delCtx, delPorts);
-
-  // 1. Admit host.delegate with EMPTY child transcript (fromSeq === 0), CAS retry, and 'queued' handoff waiting
-  const delRes = await delBinding.host.execute({ effect: delEffect1, grant: h.seed.grants[0], demands: [] });
-  assert.equal(delRes.ok, true, JSON.stringify(delRes));
-  assert.equal(casConflictTriggered, true);
-  assert.equal(inboxNextTurn.length, 0);
-  const stored1 = records.get('idem-del-1');
-  assert.ok(stored1);
-  assert.equal(delRes.value.status, 'completed', JSON.stringify({ delRes, stored1 }));
-  assert.equal(stored1.fromSeq, 0);
-  assert.equal(stored1.messageId, 'msg-del-1');
-  assert.equal(idleAfterQueue, true);
-
-  // 2. tools/result error does NOT throw synchronously out of hook
-  await mock.emitEvent(
-    'tools/result',
-    { callId: 'c1', name: 'bad_tool', arguments: {}, agent: leadAgent, signal: new AbortController().signal },
-    { isError: true, error: { message: 'boom' } },
-  );
-
-  // 3. Standalone subagent-settled wakeup on step=1 rejected, active multi-step step=2 allowed with notice stripped
-  const settledMsg = { role: 'user', source: { kind: 'subagent-settled', senderSessionId: childAgent.id }, content: [{ type: 'text', text: 'settled notice' }] };
-  const step1Res = await mock.runWaterfall(
-    'agent/pre-step',
-    { agent: leadAgent, messages: [settledMsg], turn: 1, step: 1 },
-    async p => ({ kind: 'enter', messages: p.messages, startsRequestSeries: true }),
-  );
-  assert.equal(step1Res.kind, 'reject');
-
-  const step2Res = await mock.runWaterfall(
-    'agent/pre-step',
-    { agent: leadAgent, messages: [settledMsg], turn: 1, step: 2 },
-    async p => ({ kind: 'enter', messages: p.messages, startsRequestSeries: true }),
-  );
-  assert.equal(step2Res.kind, 'enter');
-  assert.equal(step2Res.messages.length, 0);
-
-  // 4. Stale team-message on child agent pre-step rejects, and cancel/interrupt purges queued inbox entries
-  holdSecondChild = true;
-  activeEffect = delEffect2;
-  const pendingDel2 = delBinding.host.execute({ effect: delEffect2, grant: h.seed.grants[0], demands: [] });
-  await new Promise(resolve => setTimeout(resolve, 15));
-  const staleChildStep = await mock.runWaterfall(
-    'agent/pre-step',
-    { agent: childAgent, messages: [{ role: 'user', source: { kind: 'team-message', messageId: 'msg-stale-1' }, content: [] }], turn: 1, step: 1 },
-    async p => ({ kind: 'enter', messages: p.messages, startsRequestSeries: true }),
-  );
-  assert.equal(staleChildStep.kind, 'reject');
-
-  const cancelRes2 = await delBinding.host.cancel({ sessionId: h.seed.sessionId, targetIds: ['eff-del-2'] });
-  const del2Res = await pendingDel2;
-  assert.equal(interrupted, true, JSON.stringify({ cancelRes2, del2Res, sendCount, rec: records.get('idem-del-2') }));
-  assert.equal(inboxNextStep.length, 0);
-
-  delBinding.dispose();
-  baseBinding.dispose();
 });

@@ -10,10 +10,13 @@ export function admitMaterial(
   revision: AssetRevision, input: RetrievalInput, ports: RetrievalPorts,
 ): StoreResult<readonly ContextArtifact[]> {
   const c = revision.candidate;
+  const autoHydrate = input.autoHydrate === true;
+  if (!autoHydrate && c.contentRefs.some(ref => !input.materials?.some(item => item.ref.id === ref.id))) {
+    return storeFail('EFK_ARTIFACT_UNAVAILABLE', 'retrieval content has no explicit hydration');
+  }
   const material = verifyForConsumer({ role: 'asset', contentRefs: c.contentRefs,
     sourceTraces: c.sourceTraces, revokedDependencies: [], at: input.context.at }, ports.artifacts);
   if (!material.ok) return storeFail(material.error.code, 'retrieval material rejected');
-  const autoHydrate = input.autoHydrate === true || input.materials === undefined;
   const items: ContextArtifact[] = [];
   for (const ref of c.contentRefs) {
     const admitted = material.value.evidence.find(e => e.ref.id === ref.id)!;

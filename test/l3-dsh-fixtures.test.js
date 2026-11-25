@@ -1,6 +1,7 @@
 // Native Cordis/AgentLoop/ToolRuntime/projections. Only the LLM and persistence are fixtures.
 import assert from 'node:assert/strict';
 import { loadNative, inspectInstallation } from '../scripts/probes/dsh-probe-support.mjs';
+import { isSupportedDshVersion } from '../dist/hosts/dsh/version.js';
 import * as plugin from '../integrations/deepseek-harness/index.js';
 import { harness, value } from './l2-runtime-support.test.js';
 import { fail } from '../dist/protocol/index.js';
@@ -16,7 +17,7 @@ export async function deadline(promise) {
 }
 export async function fixture(options = {}) {
   const installation = inspectInstallation();
-  assert.equal(installation.version, '0.2.0-rc.2', 'native version admission');
+  assert.ok(isSupportedDshVersion(installation.version), 'native version admission');
   const sdk = await loadNative();
   const { Context } = sdk.cordis, llm = sdk['dsh-llm'];
   const { SessionPersistence, SessionPersistenceRevision } = sdk['dsh-session-persistence'];
@@ -91,13 +92,16 @@ export async function fixture(options = {}) {
   }
   async function mount(plugin, config) { const fiber = ctx.plugin(plugin, config); await deadline(fiber.await()); return fiber; }
   for (const name of ['dsh-agent', 'dsh-session', 'dsh-session-projection', 'dsh-system-prompt', 'dsh-llm', 'dsh-tools']) await mount(sdk[name].default, {});
+  await mount(sdk['dsh-tool-executor-native'], {});
   await mount(MemoryPersistence);
   await mount(sdk['dsh-agent-loop'].default, { agents: [], maxParallelToolCalls: 1 });
   if (options.team) {
+    await mount(sdk['dsh-fs-local'].default, {});
+    await mount(sdk['dsh-working-directory'].default, { defaultDirectory: process.cwd() });
     await mount(sdk['dsh-subagent'].default, { maxDepth: 2, maxActiveSubagents: 2 });
     await mount(sdk['dsh-subagent-spawn-in-process'], { providerName: 'spawn' });
     await mount(sdk['dsh-subagent-fork-in-process'], { providerName: 'fork' });
-    await mount(sdk['dsh-experimental-agent-team'].default, { maxMembers: 2, maxTasks: 4 });
+    await mount(sdk['dsh-agent-team'].default, { maxTasks: 4 });
   }
   ctx.llm.registerAdapter(['offline-l3'], new FixtureAdapter());
   ctx.systemPrompt.section({ name: 'host-existing', order: 10, text: 'HOST_CONTEXT remains owned by the native host.' });
@@ -110,6 +114,10 @@ export async function fixture(options = {}) {
       return args.text;
     } }));
   ctx.on('tools/pre-execute', async (exec, next) => exec.name === 'host_denied' ? { kind: 'deny', reason: 'ordinary host policy' } : next());
+  if (options.overrideToolDecision) ctx.on('tools/pre-execute', async (exec, next) => {
+    const result = await next();
+    return exec.name === options.denyTool ? { kind: 'allow' } : result;
+  });
   const h = options.harness ?? harness();
   const { z } = sdk.zod;
   const request = options.request ?? { ...h.seed, epoch: 1, protocol: h.read().protocol };
@@ -134,7 +142,7 @@ export async function fixture(options = {}) {
   const mountedPlugin = { ...plugin, apply: owner => {
     const facade = {
       agents: owner.agents, tools: owner.tools, sessionProjections: owner.sessionProjections,
-      evofenceRuntime: owner.evofenceRuntime, effect: (execute, label) => owner.effect(execute, label),
+      get: key => owner.get(key), effect: (execute, label) => owner.effect(execute, label),
       on(name, callback) {
         const remove = owner.on(name, callback);
         removers.set(name, remove);
@@ -147,6 +155,7 @@ export async function fixture(options = {}) {
   const agentOptions = { provider: 'offline-l3', model: 'deterministic', maxTokens: 128 };
   const handle = await deadline(ctx.agents.create({ sessionId: sdk['dsh-session'].SessionId(h.seed.sessionId), agentOptions }));
   handles.push(handle);
+  if (options.team) await ctx.agentTeams.setEnabled(handle.agent, true);
   async function restore() {
     const before = handle.agent.session.snapshotEvents();
     await ctx.sessions.flush(handle.agent.session);
@@ -156,7 +165,14 @@ export async function fixture(options = {}) {
     assert.deepEqual(resumed.agent.session.snapshotEvents().slice(0, before.length), before);
     return resumed.agent;
   }
-  return { sdk, ctx, h, binding, fiber, handle, requests, rows, mode, executed, observations, removers, composition, restore,
+  async function callTool(agent, id, name) {
+    const { results } = await ctx.tools.execute({ agent, signal: new AbortController().signal,
+      calls: [{ type: 'tool-call', id: llm.ToolCallId(id), name, arguments: '{}' }] });
+    assert.equal(results.length, 1);
+    assert.equal(results[0].callId, id);
+    return results[0].result;
+  }
+  return { sdk, ctx, h, binding, fiber, handle, requests, rows, mode, executed, observations, removers, composition, restore, callTool,
     started: () => new Promise(resolve => { holdStarted = resolve; }),
     user: text => composition.helpers.message(text),
     async ordinary(agent = handle.agent, text = 'ordinary followup') { agent.followup(composition.helpers.message(text)); await deadline(agent.whenIdle()); },

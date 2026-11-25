@@ -250,7 +250,7 @@ evofence report reports/evolution.xml --format junit
 
 ### DeepSeek Harness Cordis 插件
 
-仓库提供一个面向 DeepSeek Harness（目标版本固定为 `0.2.0-rc.2`）的 Cordis 插件 `evofence-cordis-runtime`（[`integrations/deepseek-harness/README.md`](integrations/deepseek-harness/README.md)）。它基于 `evofence/hosts/dsh` 直接把已有原生 DSH agent/session 绑定到 EvoFence 会话服务，不启动 EvoFence CLI 子进程，也不读取本地 SQLite ledger（历史 0.1.x 的只读 `evofence_verify_ledger` / `evofence_recent_runs` 工具已移除）。构建后可按本地 Cordis bundle 挂载：
+Cordis 插件 `evofence-cordis-runtime` 支持 DeepSeek Harness `>=0.2.2-rc.5`，要求 Node `>=24.9.0`。插件基于 `evofence/hosts/dsh` 把原生 DSH agent/session 绑定到 EvoFence 会话服务。构建后可从当前 checkout 挂载本地 bundle。[集成指南](integrations/deepseek-harness/README.md)
 
 ```sh
 npm run build
@@ -259,7 +259,7 @@ dsh --profile web --dump-config
 dsh --profile web
 ```
 
-该插件声明依赖 `tools`、`agents`、`sessionProjections` 与运行时组合服务 `evofenceRuntime`（组合契约 `DshComposition` 见 [`src/hosts/dsh/types.ts`](src/hosts/dsh/types.ts)），并注册原生会话控制工具 `evofence_status`、`evofence_continue`、`evofence_pause`、`evofence_resume`、`evofence_reconcile` 与 `evofence_evaluate`；内核策略、预算预留、claim 与独立评估仍留在注入的 runtime ports 中。Harness 的 Cordis API 仍处于预览阶段，详见其[工具开发文档](https://deepseek-harness.github.io/deepseek-harness/en/develop/basic/tool)和[插件打包说明](https://deepseek-harness.github.io/deepseek-harness/en/develop/basic/publish)。
+插件需要 `tools`、`agents` 和 `sessionProjections`，会注册 `evofence_status`、`evofence_continue`、`evofence_pause`、`evofence_resume`、`evofence_reconcile` 和 `evofence_evaluate`。要接管会话，提供符合 `DshComposition` 的 `evofenceRuntime` 服务，并通过 `sessionFor(agent)` 明确委托目标会话。内核策略、预算预留、claim 与独立评估由组合服务注入。[组合契约](src/hosts/dsh/types.ts) · [DSH 插件打包说明](https://deepseek-harness.github.io/deepseek-harness/en/develop/basic/publish)
 
 实验清单示例：
 

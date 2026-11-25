@@ -91,6 +91,23 @@ test('delegation depth is decremented and cannot go below zero', () => {
   assert.equal(derived.value.maxDelegationDepth, 1);
 });
 
+test('a multi-generation grant requires every ancestor and applies its scope, expiry and revocation', () => {
+  const root = baseGrant({ maxDelegationDepth: 5, revocationEpoch: 2 });
+  const middle = baseGrant({ grantId: 'middle', parentGrantRef: root.grantId,
+    maxDelegationDepth: 4, revocationEpoch: 2, expiresAt: 120 });
+  const parent = baseGrant({ grantId: 'leaf-parent', parentGrantRef: middle.grantId,
+    maxDelegationDepth: 3, revocationEpoch: 2 });
+  const leaf = request({ root, parent, now: 119, revokedEpoch: 2 });
+  assert.equal(deriveAuthority(leaf).error.code, 'EFK_AUTHORITY_DENIED');
+  const admitted = deriveAuthority({ ...leaf, ancestors: [middle] });
+  assert.equal(admitted.value.maxDelegationDepth, 2);
+  assert.equal(admitted.value.expiresAt, 120);
+  assert.equal(deriveAuthority({ ...leaf, now: 120, ancestors: [middle] }).error.code, 'EFK_GRANT_EXPIRED');
+  assert.equal(deriveAuthority({ ...leaf, ancestors: [{ ...middle, revocationEpoch: 1 }] }).error.code, 'EFK_GRANT_REVOKED');
+  assert.equal(deriveAuthority({ ...leaf, ancestors: [{ ...middle, parentGrantRef: parent.grantId }] }).error.code, 'EFK_AUTHORITY_DENIED');
+  assert.equal(deriveAuthority({ ...leaf, ancestors: [{ ...middle, capabilities: [] }] }).error.code, 'EFK_AUTHORITY_DENIED');
+});
+
 test('capabilities and node membership are both intersected', () => {
   const capability = deriveAuthority(
     request({ node: { nodeId: 'node-1', scope: fixtures.scope({ readResources: ['a'] }), capabilities: ['tool:write'] } }),

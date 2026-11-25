@@ -51,6 +51,7 @@ export interface ValidateAndPromoteInput {
   readonly ruleId: string;
   readonly temporary: boolean;
   readonly mode?: DecisionMode;
+  readonly trialExpiresAt?: number;
   readonly context: QualificationContext;
   readonly effect?: Effect | ((promoted: PromotionRecord) => StoreResult<Effect>);
 }
@@ -133,6 +134,7 @@ export function createLearningLoop(ports: LearningLoopPorts) {
           decisionRef: input.candidateDecisionRef,
           context: input.context,
           mode: input.mode,
+          trialExpiresAt: input.trialExpiresAt,
         });
         if (!validated.ok) return validated;
       }
@@ -150,6 +152,7 @@ export function createLearningLoop(ports: LearningLoopPorts) {
         ruleId: input.ruleId,
         temporary: input.temporary,
         mode: input.mode,
+        trialExpiresAt: input.trialExpiresAt,
         context: input.context,
       });
       if (!promoted.ok || input.effect === undefined) return promoted;
@@ -174,7 +177,6 @@ export function createLearningLoop(ports: LearningLoopPorts) {
         ...input,
         registry,
         feedback: input.feedback ?? feedback,
-        autoHydrate: input.materials === undefined ? true : input.autoHydrate,
       }, ports.retrieval);
     },
 

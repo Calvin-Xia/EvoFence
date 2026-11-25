@@ -81,6 +81,7 @@ const INTEGRATION_DOC_FILES = [
   'integrations/codex/skills/run-evolution/SKILL.md',
   'integrations/deepseek-harness/L3-DSH-REPORT.md',
   'integrations/deepseek-harness/README.md',
+  'integrations/deepseek-harness/VERSION-MATRIX.md',
   'integrations/opencode/README.md',
   'integrations/pi/README.md',
 ];
@@ -384,22 +385,61 @@ test('all five host integrations document admission; CLI integrations expose the
   // DSH now binds the existing native session, rather than dispatching the legacy CLI.
   // Check its explicit admission seam and optional default composition without imposing CLI configuration.
   const nativeReadme = await read('integrations/deepseek-harness/README.md');
-  assert.match(nativeReadme, /treats `evofenceRuntime` as an \*\*optional\*\* service/);
-  assert.match(nativeReadme, /Exact host `version`/);
+  assert.match(nativeReadme, /requires `evofenceRuntime` as an \*\*injected\*\* service/);
+  assert.match(nativeReadme, /Running host `version`/);
   assert.match(nativeReadme, /createDefaultDshComposition\(\)/);
   assert.match(nativeReadme, /launches no CLI subprocess/);
   const entry = await import('../integrations/deepseek-harness/index.js');
   assert.equal(entry.name, 'evofence-cordis-runtime');
-  assert.deepEqual(entry.inject, ['tools', 'agents', 'sessionProjections']);
+  assert.deepEqual(entry.inject, ['tools', 'agents', 'sessionProjections', 'evofenceRuntime']);
   assert.equal(typeof entry.apply, 'function');
   const source = await read('integrations/deepseek-harness/index.js');
   assert.match(source, /['"]evofence\/hosts\/dsh['"]/);
   assert.doesNotMatch(source, /node:child_process|runEvolution|runEvoFence/);
   const patchYml = await read('integrations/deepseek-harness/cordis.patch.yml');
   assert.match(patchYml, /id:\s*evofence-cordis-runtime/);
-  const rootPkg = await readJson('package.json');
   const dshPkg = await readJson('integrations/deepseek-harness/package.json');
-  assert.equal(dshPkg.engines.node, rootPkg.engines.node);
+  assert.equal(dshPkg.engines.node, '>=24.9.0');
+  assert.equal(dshPkg.engines.dsh, '>=0.2.2-rc.5');
+  assert.equal(Object.keys(dshPkg.peerDependencies ?? {}).some(name => name.startsWith('@deepseek-ai/')), false,
+    'npm peer resolution must not impose a second prerelease version gate on injected SDK services');
+});
+
+test('the DeepSeek Harness bundle ships the metadata Plugin Manager reads', async () => {
+  const pkg = await readJson('integrations/deepseek-harness/package.json');
+  assert.equal(pkg.dsh.bundle.patch, './cordis.patch.yml');
+  assert.equal('manifestVersion' in pkg.dsh, false, 'manifestVersion is not a documented bundle field');
+  assert.equal(pkg.exports['.'], './index.js');
+  assert.equal(pkg.exports['./locale/*.json'], './locale/*.json');
+  assert.equal(pkg.exports['./icon'], './icon.svg');
+  for (const entry of ['locale/*.json', 'icon.svg']) {
+    assert.ok(pkg.files.includes(entry), `files must publish ${entry}`);
+  }
+
+  for (const [locale, expected] of [['en', /EvoFence/], ['zh', /EvoFence/]]) {
+    const file = `integrations/deepseek-harness/locale/${locale}.json`;
+    const meta = (await readJson(file)).meta;
+    assert.match(meta.title, expected, `${file} needs a title`);
+    assert.ok(meta.description.length > 80, `${file} needs a capability description`);
+    assert.equal('detail' in meta, false, 'this Host-only bundle has no preview document to declare');
+  }
+
+  // The Host rejects an icon that is missing, oversized, or not a real image of its declared format.
+  const icon = await read('integrations/deepseek-harness/icon.svg');
+  assert.ok(icon.trimStart().startsWith('<svg'), 'the icon must be an SVG document');
+  assert.match(icon, /viewBox="0 0 64 64"/);
+  assert.ok(Buffer.byteLength(icon) < 256 * 1024, 'the icon must stay under the 256 KiB limit');
+  const patchText = await read('integrations/deepseek-harness/cordis.patch.yml');
+  assert.equal(patchText.includes('@local/evofence-deepseek-harness'), true,
+    'the patch entry must name this package');
+
+  // The README tool table and the registered tool list are edited by hand in two places; pin them
+  // together so a rename cannot leave the documentation advertising a tool that no longer exists.
+  const { CONTROL_TOOLS } = await import('../dist/hosts/dsh/controls.js');
+  const readme = await read('integrations/deepseek-harness/README.md');
+  const documented = [...readme.matchAll(/^\| `(evofence_[a-z]+)` \|/gm)].map(match => match[1]).sort();
+  assert.deepEqual(documented, [...CONTROL_TOOLS].sort(),
+    'the README tool table must list exactly the registered control tools');
 });
 
 test('the public package API adds verifyBundle without changing existing export shapes', () => {
@@ -453,7 +493,8 @@ test('each host documents its budget authority and unknown costs; CLI hosts docu
   assert.match(nativeReadme, /missing counters and absent USD\/invoice values remain `null`/);
   assert.match(nativeReadme, /runtime retains reservations when cost is unknown/);
   assert.match(nativeReadme, /implicit extra loop steps are rejected/);
-  assert.match(nativeReadme, /SDK\/provider retries within that step are not a proven budget bound/);
+  assert.match(nativeReadme, /denies DSH loop retries before the provider runs/);
+  assert.match(nativeReadme, /provider's own transport retry behavior is outside DSH's request hook/);
 });
 
 test('JS integrations surface structured CLI errors and retain a fallback for non-JSON stderr', async () => {

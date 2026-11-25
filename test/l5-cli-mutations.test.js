@@ -17,12 +17,12 @@ const invariants = pathToFileURL(path.join(ROOT, 'test/l5-cli-invariants.test.js
 
 const mutations = [
   ['cp1 copied classification', null, null, 'assertCliOwnsNoClassification(sourceDirectory);'],
-  ['cp2 omitted unknown effect', 'state.unknownEffectIds.map(id =>',
-    "state.unknownEffectIds.filter(id => id !== 'effect:plan-1:n1').map(id =>", 'assertUnknown(view);'],
+  ['cp2 omitted unknown effect', 'state.unknownEffectIds.map(effect =>',
+    "state.unknownEffectIds.filter(id => id !== 'effect:plan-1:n1').map(effect =>", 'assertUnknown(view);'],
   ['cp3 unknown promoted to success', "status: 'unknown'", "status: 'succeeded'", 'assertUnknown(view);'],
-  ['cp3 failed branch erased', 'branches: node.requiredBranches.map(id =>',
-    "branches: node.requiredBranches.filter(id => id !== 'bad').map(id =>", 'assertBranches(view);'],
-  ['cp3 redaction removed', 'storeOk(safeValue(view))', 'storeOk(view)',
+  ['cp3 failed branch erased', 'branches: node.requiredBranches.map(branch =>',
+    "branches: node.requiredBranches.filter(id => id !== 'bad').map(branch =>", 'assertBranches(view);'],
+  ['cp3 redaction removed', 'record.reasons.map(reviewReason)', 'record.reasons',
     "for (const format of ['text', 'json', 'sarif', 'junit']) assertPrivacy(formatKernelView(view, format));"],
 ];
 for (const [name, needle, replacement, check] of mutations) test(`${name}: real production mutation red, byte restore green`, () => {

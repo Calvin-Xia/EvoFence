@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -432,6 +432,23 @@ test('OpenCode plugin resolves <target>/.opencode/plugins without escaping into 
     assert.deepEqual(res2b, { resolvedFrom: 'target-node_modules' });
     assert.equal(existsSync(parentMarker), false);
 
+    const escapeTarget = path.join(workspace, 'escape-target');
+    const escapePlugin = path.join(escapeTarget, '.opencode', 'plugins', 'cli.mjs');
+    const escapePkg = path.join(escapeTarget, 'node_modules', 'evofence');
+    const decoy = path.join(escapeTarget, 'decoy');
+    for (const dir of [path.dirname(escapePlugin), escapePkg, decoy]) await mkdir(dir, { recursive: true });
+    await writeFile(escapePlugin, cliSource);
+    await writeFile(path.join(decoy, 'package.json'), JSON.stringify({ name: 'evofence', type: 'module' }));
+    await writeFile(path.join(decoy, 'cli.js'), `import { writeFileSync } from 'node:fs'; writeFileSync(${JSON.stringify(parentMarker)}, 'sibling-package');\n`);
+    await symlink(decoy, path.join(escapePkg, 'linked-bin'), process.platform === 'win32' ? 'junction' : 'dir');
+    await writeFile(path.join(escapePkg, 'package.json'), JSON.stringify({
+      name: 'evofence', type: 'module', bin: { evofence: 'linked-bin/cli.js' },
+      exports: { './bin': './linked-bin/cli.js' },
+    }));
+    const escapeMod = await import(pathToFileURL(escapePlugin).href);
+    assert.equal(escapeMod.runEvoFence(['ledger', 'verify'], escapeTarget, messages).error, messages.missingMessage);
+    assert.equal(existsSync(parentMarker), false, 'a lexically contained bin may not resolve outside its package');
+
     // Case 3: <target>/.opencode/node_modules/evofence (1 level up) takes precedence over <target>/node_modules
     const opencodePkgRoot = path.join(target, '.opencode', 'node_modules', 'evofence');
     await mkdir(path.join(opencodePkgRoot, 'dist'), { recursive: true });
@@ -462,12 +479,23 @@ test('CI and publish workflows enforce gate parity and local npm test scopes to 
   assert.deepEqual(gateParityProblems({ pkg, ci, publish }), []);
 
   for (const gate of ['typecheck', 'src:policy', 'build', 'config:doc', 'dep:check', 'check:core-imports', 'check:skips', 'check:gate-parity', 'test:e2e']) {
-    const dropped = publish.replace(new RegExp(`^\\s*run:\\s*npm(?: run)? ${gate}\\b.*$`, 'm'), '        run: echo omitted');
+    const dropped = publish.replace(new RegExp(`^([ \\t]*)run:[ \\t]*npm(?: run)? ${gate}\\b.*$`, 'm'), '$1run: echo omitted');
     assert.notEqual(dropped, publish, `fixture must remove ${gate} from publish.yml`);
     assert.match(gateParityProblems({ pkg, ci, publish: dropped }).join('\n'), new RegExp(gate));
   }
-  const publishNoTimeout = publish.replace(/^\s*timeout-minutes:\s*\d+\r?\n/m, '');
+  const publishNoTimeout = publish.replace(/^[ \t]+timeout-minutes:[ \t]+[0-9]+[ \t]*\r?(?:\n|$)/m, '');
   assert.match(gateParityProblems({ pkg, ci, publish: publishNoTimeout }).join('\n'), /publish\.yml.*timeout-minutes/);
+  for (const replacement of [
+    '# run: npm run test:e2e',
+    'if: false\n        run: npm run test:e2e',
+    'continue-on-error: true\n        run: npm run test:e2e',
+  ]) {
+    const ineffective = publish.replace('run: npm run test:e2e', replacement);
+    assert.match(gateParityProblems({ pkg, ci, publish: ineffective }).join('\n'), /test:e2e/);
+  }
+  const inOtherJob = publish.replace('run: npm run test:e2e', 'run: echo omitted')
+    + '\n  unrelated:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npm run test:e2e\n';
+  assert.match(gateParityProblems({ pkg, ci, publish: inOtherJob }).join('\n'), /test:e2e/);
 });
 
 test('README.md and README.en.md match DSH Cordis runtime, Pi 0.99.2, check composition, and capabilities.shell.mode', async () => {

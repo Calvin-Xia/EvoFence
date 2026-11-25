@@ -31,8 +31,8 @@ export function claimIdFor(binding: Binding): string {
   return binding.attemptId;
 }
 
-export function claimFor(binding: Binding, claimedAt: Instant): Claim {
-  return { claimId: claimIdFor(binding), binding, claimedAt };
+export function claimFor(binding: Binding, claimedAt: Instant, noLeaseDeadline?: Instant): Claim {
+  return { claimId: claimIdFor(binding), binding, claimedAt, ...(noLeaseDeadline === undefined ? {} : { noLeaseDeadline }) };
 }
 
 export function findClaim(
@@ -56,7 +56,7 @@ export function findClaim(
 export function compareClaims(left: Claim, right: Claim): number {
   const key = (claim: Claim) => JSON.stringify([
     claim.binding.sessionId, claim.binding.nodeId, claim.binding.attemptOrdinal,
-    claim.binding.epoch, claim.binding.attemptId, claim.claimId, claim.claimedAt, claim.binding,
+    claim.binding.epoch, claim.binding.attemptId, claim.claimId, claim.claimedAt, claim.noLeaseDeadline ?? null, claim.binding,
   ]);
   const a = key(left);
   const b = key(right);

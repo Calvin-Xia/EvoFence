@@ -1,5 +1,5 @@
-import { closeSync, constants, copyFileSync, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync,
-  realpathSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync,
+  realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { canonical } from '../../kernel/store/index.js';
@@ -8,6 +8,7 @@ import { IMPORTER_VERSION, SOURCE_DIRECTORY, SOURCE_PROTOCOL } from './types.js'
 import type { HistoricalImport, ImportOutcome, LegacyExport } from './types.js';
 import { boundary, digest, external, json, keys, readRegular, reject, utf8 } from './boundary.js';
 import { decodeExport } from './exporter.js';
+import { openSqliteConnection } from '../sqlite-driver.js';
 
 function importId(bundle: LegacyExport): string { return digest(`${bundle.source.format}\n${bundle.source.digest}`).slice(7); }
 function historical(bundle: LegacyExport, importedAt: number): HistoricalImport {
@@ -77,28 +78,26 @@ export function importLegacy(value: unknown, archiveRoot: string, importedAt: nu
     return external('EFK_ARTIFACT_UNAVAILABLE', 'historical import filesystem operation failed', () => {
       const file = destination(archiveRoot, bundle);
       if (existsSync(file)) return duplicate(file, bundle);
-      const archive = historical(bundle, importedAt), staging = `${file}.${randomUUID()}.pending`;
-      const fd = openSync(staging, 'wx');
-      try { writeFileSync(fd, `${canonical(archive)}\n`); fsyncSync(fd); }
-      finally { closeSync(fd); }
+      const mutex = path.join(path.dirname(path.dirname(file)), '.evofence-legacy-publication.sqlite');
+      const stat = lstatSync(mutex, { throwIfNoEntry: false });
+      if (stat !== undefined && (!stat.isFile() || stat.nlink !== 1)) reject('EFK_AUTHORITY_DENIED', 'invalid history publication lock');
+      const lock = openSqliteConnection(mutex);
       try {
-        // Atomic publication without overwrite; a crash never exposes half of a JSON record.
-        try { linkSync(staging, file); }
-        catch (error) {
-          const code = (error as NodeJS.ErrnoException).code;
-          if (code === 'EEXIST') return duplicate(file, bundle);
-          if (code === 'EPERM' || code === 'EXDEV') {
-            try { copyFileSync(staging, file, constants.COPYFILE_EXCL); }
-            catch (copyError) {
-              if ((copyError as NodeJS.ErrnoException).code === 'EEXIST') return duplicate(file, bundle);
-              throw copyError;
-            }
-          } else {
-            throw error;
-          }
+        // SQLite's exclusive writer reservation is released by the OS even after a crash.
+        lock.exec('BEGIN IMMEDIATE');
+        if (existsSync(file)) return duplicate(file, bundle);
+        const archive = historical(bundle, importedAt), staging = `${file}.${randomUUID()}.pending`;
+        try {
+          const fd = openSync(staging, 'wx');
+          try { writeFileSync(fd, `${canonical(archive)}\n`); fsyncSync(fd); }
+          finally { closeSync(fd); }
+          // All publishers serialize through the same lock, and readers see one atomic rename.
+          renameSync(staging, file);
+        } finally {
+          if (existsSync(staging)) unlinkSync(staging);
         }
         return { disposition: 'imported', file, archive };
-      } finally { unlinkSync(staging); }
+      } finally { lock.close(); }
     });
   });
 }

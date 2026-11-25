@@ -234,34 +234,49 @@ export function improvementBaselineScore(
   }
   visited.add(accepted.seq);
 
-  const previous = latestEvent(events, (event) => event.event_type === 'candidate.accepted'
+  const sameRun = latestEvent(events, (event) => event.event_type === 'candidate.accepted'
     && event.run_id === accepted.run_id && event.seq < accepted.seq);
+  const parentSha = payloadOf(accepted).parent_sha;
+  if (sameRun && payloadOf(sameRun).sha !== parentSha) {
+    throw new EvoFenceError('LEDGER_CORRUPT', `prior acceptance sha ${payloadOf(sameRun).sha ?? 'missing'} disagrees with the accepted parent ${parentSha ?? 'missing'} for generation ${payloadOf(accepted).generation_id ?? 'unknown'}; the improvement baseline is from another branch.`);
+  }
+  const parents = events.filter(event => event.event_type === 'candidate.accepted' && event.seq < accepted.seq
+    && payloadOf(event).sha === parentSha);
+  if (parents.length > 1) throw new EvoFenceError('LEDGER_CORRUPT', 'acceptance has more than one recorded generation for its parent commit.');
+  const previous = sameRun ?? parents[0];
   if (previous) {
-    if (payloadOf(previous).sha !== payloadOf(accepted).parent_sha) {
-      throw new EvoFenceError('LEDGER_CORRUPT', `prior acceptance sha ${payloadOf(previous).sha ?? 'missing'} disagrees with the accepted parent ${payloadOf(accepted).parent_sha ?? 'missing'} for generation ${payloadOf(accepted).generation_id ?? 'unknown'}; the improvement baseline is from another branch.`);
-    }
     const prevGenerationId = payloadOf(previous).generation_id ?? 'unknown';
     proposalEventFor(events, previous);
     verifyGateDecision(events, previous);
     const prevRunStarted = runStartedEventFor(events, previous.run_id, previous.seq);
     const prevRequireScore = contractRequiresObjectiveScore(prevRunStarted);
     verifyAcceptanceEvidence(previous, evidenceEventFor(events, previous), prevGenerationId, prevRequireScore);
-    if (prevRunStarted) {
-      verifyImprovementEvidence(events, previous, prevRunStarted, prevGenerationId, visited, false);
-    } else {
-      improvementBaselineScore(events, previous, prevRequireScore, visited);
-    }
+    verifyImprovementEvidence(events, previous, prevRunStarted, prevGenerationId, visited);
     const score = payloadOf(previous).objective_score;
-    return typeof score === 'number' ? score : null;
+    if (sameRun) return typeof score === 'number' ? score : null;
   }
-  const baselines = events.filter((event) => event.event_type === 'evidence.baseline'
+  const started = runStartedEventFor(events, accepted.run_id, accepted.seq);
+  const startBase = payloadOf(started).base_sha;
+  if (startBase !== undefined && startBase !== parentSha) {
+    throw new EvoFenceError('LEDGER_CORRUPT', 'run.started base_sha disagrees with the first accepted parent.');
+  }
+  const baselines = events.filter(event => event.event_type === 'evidence.baseline'
     && event.run_id === accepted.run_id && event.seq < accepted.seq);
   if (baselines.length > 1) {
     throw new EvoFenceError('LEDGER_CORRUPT', `${baselines.length} evidence.baseline events precede the acceptance of generation ${payloadOf(accepted).generation_id ?? 'unknown'}; the baseline is ambiguous.`);
   }
-  if (!baselines.length) return null;
+  if (!baselines.length) {
+    if (!requireBaselineObjective) {
+      throw new EvoFenceError('LEDGER_CORRUPT', `Correctness-only acceptance for run ${accepted.run_id} has no preceding evidence.baseline.`);
+    }
+    return null;
+  }
+  if (started !== null && baselines[0].seq <= started.seq) {
+    throw new EvoFenceError('LEDGER_CORRUPT', 'evidence.baseline must follow its run.started contract snapshot.');
+  }
   const baseline = payloadOf(baselines[0]);
-  const baselineObjectiveValid = requireBaselineObjective ? baseline.objective?.valid_score === true : true;
+  const baselineObjectiveValid = requireBaselineObjective ? baseline.objective?.valid_score === true
+    : baseline.objective == null || baseline.objective.configured === false;
   const baselineGateOk = baseline.all_public_passed === true
     && baseline.all_private_within_tolerance === true
     && baselineObjectiveValid;
@@ -283,7 +298,6 @@ export function verifyImprovementEvidence(
   runStartedEvent: LedgerEvent | null,
   generationId: string,
   visited = new Set<number>(),
-  enforceMinDelta = true,
 ): void {
   if (!accepted) return;
   const requireScore = contractRequiresObjectiveScore(runStartedEvent);
@@ -301,14 +315,14 @@ export function verifyImprovementEvidence(
   }
   const direction = payloadOf(runStartedEvent).contract_snapshot?.objective?.direction;
   const baselineScore = improvementBaselineScore(events, accepted, true, visited);
-  if (baselineScore === null || typeof direction !== 'string') {
+  if (baselineScore === null || (direction !== 'maximize' && direction !== 'minimize')) {
     throw new EvoFenceError('LEDGER_CORRUPT', `candidate.accepted improvement ${improvement} for generation ${generationId} cannot be derived from ledger evidence.`);
   }
   const expected = direction === 'maximize' ? score - baselineScore : baselineScore - score;
   if (expected !== improvement) {
     throw new EvoFenceError('LEDGER_CORRUPT', `candidate.accepted improvement ${improvement} disagrees with ledger evidence (expected ${expected}) for generation ${generationId}.`);
   }
-  const requireMinDelta = enforceMinDelta && payloadOf(runStartedEvent).contract_snapshot?.acceptance?.require_objective_improvement !== false;
+  const requireMinDelta = payloadOf(runStartedEvent).contract_snapshot?.acceptance?.require_objective_improvement !== false;
   if (requireMinDelta) {
     const minDelta = payloadOf(runStartedEvent).contract_snapshot?.objective?.min_delta;
     if (typeof minDelta !== 'number' || !(improvement >= minDelta)) {

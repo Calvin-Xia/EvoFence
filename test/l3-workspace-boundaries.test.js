@@ -18,6 +18,12 @@ for (const kind of ['git', 'fs']) {
     err(await f.provider.apply({ ...a, effect: { ...a.effect, binding: { ...a.effect.binding, baseDigest: digest.digest('false base') } } }, c.ref), 'EFK_ARTIFACT_BINDING_MISMATCH');
     assert.deepEqual(ok(await f.provider.base()), base);
     assert.equal(ok(f.store.outbox('session-1')).entries[0].state, 'intended');
+    const session = ok(f.store.exportSession('session-1'));
+    ok(f.store.dispatchEffect('session-1', {
+      effectId: a.effect.effectId, claimId: 'other-writer-dispatch', epoch: session.epoch, expectedRevision: session.revision,
+    }));
+    err(await f.provider.apply(a, c.ref), 'EFK_EFFECT_NON_IDEMPOTENT_RETRY');
+    assert.deepEqual(ok(await f.provider.base()), base);
   });
   test(`cp2 ${kind}: old writer fencing token is rejected across provider restart`, async t => {
     const f = await fixture(kind, t), a = await candidate(f, 'new', [{ path: 'a.txt', file: text('new\n') }], 5);

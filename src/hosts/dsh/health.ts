@@ -2,7 +2,7 @@
 import { fail, type ErrorEnvelope } from '../../protocol/index.js';
 import { err, ok, type HostResult } from '../../runtime/host-port/index.js';
 import { identity } from './mapping.js';
-import type { DshComposition, DshObservation, DshSession } from './types.js';
+import type { DshComposition, DshObservation, DshSession, NativeAgent, NativeContext } from './types.js';
 
 export function stopEvolution(session: DshSession, composition: DshComposition, error: ErrorEnvelope): void {
   session.fault = error;
@@ -30,11 +30,14 @@ export function unexpected(session: DshSession, composition: DshComposition, sta
   return error;
 }
 export function emitObservation(session: DshSession, composition: DshComposition, observation: DshObservation): void {
-  session.observations.push(observation);
   try { composition.onObservation(observation); }
   catch { unexpected(session, composition, observation.type); }
 }
 export function healthy(session: DshSession): HostResult<void> {
   if (session.disposed) return err(fail('EFK_HOST_SESSION_MISMATCH', 'DSH binding has been disposed', [session.agent.id]));
   return session.fault === null ? ok(undefined) : err(session.fault);
+}
+/** Registry identity only: the host still tracks this exact object under this id. */
+export function agentRegistered(ctx: NativeContext, agent: NativeAgent | undefined): agent is NativeAgent {
+  return agent !== undefined && ctx.agents.get(agent.id) === agent;
 }

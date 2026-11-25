@@ -308,6 +308,8 @@ test('run: drives the full loop through a stub adapter and exits 0 with ACCEPTED
   assert.equal(outcome.iterations.length, 1);
   assert.equal(outcome.iterations[0].decision, 'ACCEPT');
   assert.ok(outcome.active_generation && typeof outcome.active_generation.generation_id === 'string');
+  assert.equal(runGit(fixture.root, ['rev-parse', 'refs/evofence/active']), outcome.active_generation.sha);
+  assert.equal(runGit(fixture.root, ['show', `${outcome.active_generation.sha}:score.txt`]), '0.75');
   // Node 24 warns (DEP0190) about the adapter's `shell: true` dispatch on Windows; the CLI itself
   // must not print an error code or leak a stack on a successful run.
   assert.doesNotMatch(fixture.run.stderr, /^\[[A-Z_]+\]/m, 'a successful run must not print an error code');
@@ -318,6 +320,43 @@ test('run: drives the full loop through a stub adapter and exits 0 with ACCEPTED
   assert.equal(text.status, 0, text.stderr);
   assert.match(text.stdout, /finished: ACCEPTED\./);
   assert.match(text.stdout, /Active generation: /);
+});
+
+test('run: an improved candidate that fails independent evidence cannot advance the generation', async () => {
+  const { directory, root } = await makeRepo('evidence-refusal');
+  try {
+    const wrapper = await installStub(directory);
+    await seedBaseline(root);
+    await writeFile(path.join(root, 'compatibility.mjs'), `import { readFileSync } from 'node:fs';
+const score = Number(readFileSync(new URL('./score.txt', import.meta.url), 'utf8'));
+process.exitCode = score <= ${BASELINE_SCORE} ? 0 : 1;
+`);
+    runGit(root, ['add', 'compatibility.mjs']);
+    runGit(root, ['commit', '--quiet', '-m', 'pin independent compatibility check']);
+    const baseline = runGit(root, ['rev-parse', 'HEAD']);
+    assert.equal(runCli(['init'], root).status, 0);
+    await writeFile(path.join(root, '.evofence', 'config.yaml'), configYaml(stubCommand(wrapper)));
+    await writeFile(path.join(root, '.evofence', 'contract.yaml'), contractYaml({ publicCommand: 'node compatibility.mjs' }));
+
+    const result = runCli(['run', '--goal', 'goal.md', '--iterations', '1', '--json'], root);
+    assert.equal(result.status, 0, result.stderr);
+    const outcome = JSON.parse(result.stdout);
+    assert.equal(outcome.iterations[0].decision, 'REJECT');
+    assert.equal(outcome.active_generation.sha, baseline);
+    assert.equal(runGit(root, ['rev-parse', 'refs/evofence/active']), baseline);
+    assert.equal(runGit(root, ['show', 'refs/evofence/active:score.txt']), BASELINE_SCORE);
+    const ledger = new Ledger(ledgerPath(root), { readOnly: true });
+    try {
+      const events = ledger.events(outcome.run_id);
+      const candidate = events.find(e => e.event_type === 'evidence.candidate');
+      assert.equal(candidate.payload.evidence.objective.score, 0.75);
+      assert.equal(candidate.payload.evidence.all_public_passed, false);
+      assert.equal(events.some(e => e.event_type === 'candidate.accepted'), false);
+      assert.equal(ledger.verifyIntegrity().valid, true);
+    } finally { ledger.close(); }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 });
 
 test('run: an unknown adapter exits 1 with UNKNOWN_ADAPTER', () => {

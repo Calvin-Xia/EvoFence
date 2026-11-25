@@ -1,34 +1,39 @@
 import { existsSync, readFileSync } from 'node:fs';
 
 async function loadDshHost() {
-  try {
-    return await import('evofence/hosts/dsh');
-  } catch (error) {
-    if (error?.code !== 'ERR_MODULE_NOT_FOUND') throw error;
-    const localDist = new URL('../../dist/hosts/dsh/index.js', import.meta.url);
-    const rootPkg = new URL('../../package.json', import.meta.url);
-    if (existsSync(localDist) && existsSync(rootPkg)) {
-      const pkg = JSON.parse(readFileSync(rootPkg, 'utf8'));
-      if (pkg.name === 'evofence') return await import(localDist.href);
-    }
-    throw error;
+  const rootPkg = new URL('../../package.json', import.meta.url);
+  const localDist = new URL('../../dist/hosts/dsh/index.js', import.meta.url);
+  // A checkout-shaped install prefers its own build so the bundle and the adapter come from one
+  // revision. Falling back to the declared dependency keeps a stale or missing dist/ from turning
+  // into a path-shaped import error.
+  if (existsSync(rootPkg) && existsSync(localDist)
+    && JSON.parse(readFileSync(rootPkg, 'utf8')).name === 'evofence') {
+    return import(localDist.href);
   }
+  return import('evofence/hosts/dsh');
 }
 
-const { createDshBinding, createDefaultDshComposition } = await loadDshHost();
+const { createDshBinding, DSH_HOST_RANGE, isSupportedDshVersion } = await loadDshHost();
 
 export const name = 'evofence-cordis-runtime';
-export const inject = ['tools', 'agents', 'sessionProjections'];
-
-function readOptionalRuntime(ctx) {
-  if (ctx === null || typeof ctx !== 'object') return undefined;
-  if (typeof ctx.get === 'function') return ctx.get('evofenceRuntime');
-  if ('evofenceRuntime' in ctx) return ctx.evofenceRuntime;
-  return undefined;
-}
+// `evofenceRuntime` is a required injection, not an optional lookup: Cordis keeps this plugin
+// unapplied until a provider publishes the service, so a profile without a provider installs no
+// hook, no control tool and no per-session restriction. A provider that loads later simply
+// activates the plugin at that point — the activation-order race is the host's to resolve.
+export const inject = ['tools', 'agents', 'sessionProjections', 'evofenceRuntime'];
 
 export function apply(ctx) {
-  const supplied = readOptionalRuntime(ctx);
-  const composition = supplied === undefined ? createDefaultDshComposition() : supplied;
-  return createDshBinding(ctx, composition);
+  const supplied = typeof ctx?.get === 'function' ? ctx.get('evofenceRuntime') : undefined;
+  if (supplied === undefined) {
+    // Unreachable through Cordis once `inject` is honored; a direct caller gets an explicit refusal
+    // instead of a silently idle binding.
+    throw new Error('DSH bundle requires an evofenceRuntime service');
+  }
+  if (supplied === null || typeof supplied !== 'object') {
+    throw new Error('DSH bundle requires a valid DshComposition');
+  }
+  if (!isSupportedDshVersion(supplied.version)) {
+    throw new Error(`DSH bundle requires ${DSH_HOST_RANGE}`);
+  }
+  return createDshBinding(ctx, supplied);
 }

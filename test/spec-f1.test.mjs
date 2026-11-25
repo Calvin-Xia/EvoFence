@@ -304,6 +304,7 @@ async function buildAuditFixture({
   evidenceLegacyDuplicate = false,
   evidenceInvalidScore = false,
   minDeltaAboveImprovement = false,
+  ancestorBelowMinDelta = false,
   acceptedMissingScore = false,
   baselineFailedGate = false,
   baselineInvalidScore = false,
@@ -365,7 +366,8 @@ async function buildAuditFixture({
   await mkdir(path.dirname(ledgerFile), { recursive: true });
   const ledger = new Ledger(ledgerFile);
   const appendRunStarted = () => ledger.append('run.started', AUDIT_RUN_ID, {
-    contract_snapshot: { objective: { name: OBJECTIVE_METRIC, direction: 'maximize', min_delta: minDeltaAboveImprovement ? 1.0 : 0.1 } },
+    contract_snapshot: { objective: { name: OBJECTIVE_METRIC, direction: 'maximize',
+      min_delta: minDeltaAboveImprovement ? 1.0 : ancestorBelowMinDelta ? 0.125 : 0.09 } },
   });
   const appendMainProposal = () => {
     ledger.append('proposal.created', AUDIT_RUN_ID, {
@@ -1105,6 +1107,18 @@ test('generationDiff derives improvement from a validated prior acceptance', asy
     assert.equal(report.objective.improvement, OBJECTIVE_SCORE - PRIOR_SCORE);
   } finally {
     await rm(auditFixture.directory, { recursive: true, force: true });
+  }
+});
+
+test('generationDiff verifies the minimum delta of an ancestor even when its descendant clears it', async () => {
+  const f = await buildAuditFixture({ priorAccepted: true, ancestorBelowMinDelta: true });
+  try {
+    await assert.rejects(callGenerationDiffAt(f, f.generationId), {
+      code: 'LEDGER_CORRUPT',
+      message: /g-audit-fixture-i00 does not meet the contract min_delta 0\.125/,
+    });
+  } finally {
+    await rm(f.directory, { recursive: true, force: true });
   }
 });
 

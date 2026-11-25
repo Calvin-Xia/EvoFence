@@ -18,8 +18,10 @@ export function createRevocationService(ports: RevocationPorts) {
   }
   async function emitInvalidations(record: RevocationRecord): Promise<void> {
     for (const event of record.invalidatedSessions ?? []) {
-      if (ports.onSessionInvalidated) await ports.onSessionInvalidated(event);
-      for (const listener of listeners) await listener(event);
+      const callbacks = [...listeners];
+      if (ports.onSessionInvalidated) callbacks.unshift(ports.onSessionInvalidated);
+      // Durable invalidations remain queryable even when one callback cannot receive delivery.
+      await Promise.allSettled(callbacks.map(listener => Promise.resolve().then(() => listener(event))));
     }
   }
   const promotion = createPromotionService(ports.promotion);
@@ -31,16 +33,15 @@ export function createRevocationService(ports: RevocationPorts) {
   return {
     monitor(input: MonitorInput) {
       const copy = JSON.parse(canonical(input)) as MonitorInput;
-      return serial(async () => {
+      return serial(() => {
         const journal = ports.promotion.journal.exportSession(ports.promotion.sessionId);
         const alreadyExists = journal.ok
           ? (records(ports, journal.value) as StoreResult<readonly RevocationRecord[]>)
           : null;
         const hadPrior = alreadyExists?.ok === true && alreadyExists.value.some(r => r.requestId === copy.requestId);
-        const result = begin(ports, copy);
-        if (result.ok && result.value !== null && !hadPrior) {
-          await emitInvalidations(result.value);
-        }
+        return { result: begin(ports, copy), hadPrior };
+      }).then(async ({ result, hadPrior }) => {
+        if (result.ok && result.value !== null && !hadPrior) await emitInvalidations(result.value);
         return result;
       });
     },

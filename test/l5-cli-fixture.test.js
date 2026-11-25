@@ -40,7 +40,8 @@ export async function makeReviewFixture() {
     ['cancelled', null, 'cancelled'], ['done', null, 'succeeded'], ['human', null, 'waiting'], ['join', null, 'waiting']]);
   const s = f.read();
   const queued = { ...effects[0], effectId: 'timer-future', idempotencyKey: 'timer-future', kind: 'timer.wait',
-    reservationRef: null, leases: [], binding: bindingFor(s, f.seed, 'ready'), payload: { ...effects[0].payload, context: null } };
+    reservationRef: null, leases: [], binding: bindingFor(s, f.seed, 'ready'),
+    payload: { ...effects[0].payload, context: null, targetIds: ['ready'] } };
   value(f.store.append({ sessionId: f.seed.sessionId, epoch: s.epoch, expectedRevision: s.revision,
     requestId: 'future-intention', effects: [queued], receipts: [],
     events: [event(s, 'future-intention', 'timer', 'effect.intended', { binding: queued.binding, effectId: queued.effectId })] }));

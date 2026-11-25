@@ -17,6 +17,7 @@
  */
 import { fail } from '../../protocol/index.js';
 import type { ErrorEnvelope } from '../../protocol/index.js';
+import { canonical } from '../store/identity.js';
 import type { PolicyResult, TrustDomain } from './types.js';
 import type { ArtifactRef, Grant, Scope } from './wire.js';
 
@@ -109,6 +110,8 @@ export interface AuthorityRequest {
   readonly revokedEpoch: number;
   readonly root: Grant;
   readonly parent: Grant;
+  /** Trusted intermediate grants, resolved by parentGrantRef from parent back to root. */
+  readonly ancestors?: readonly Grant[];
   /** `TaskContract.scope`; part of the ceiling, so a template cannot widen it. */
   readonly task: Scope;
   readonly node: AuthorityNodeRequest;
@@ -137,34 +140,51 @@ const denied = (code: 'EFK_AUTHORITY_DENIED' | 'EFK_GRANT_EXPIRED' | 'EFK_GRANT_
  */
 export function deriveAuthority(request: AuthorityRequest): PolicyResult<EffectiveAuthority> {
   const { root, parent, task, node } = request;
+  if (root.parentGrantRef !== null) {
+    return denied('EFK_AUTHORITY_DENIED', 'root grant cannot carry a parentGrantRef', node.nodeId);
+  }
+  const available = new Map<string, Grant>();
+  for (const grant of [root, parent, ...(request.ancestors ?? [])]) {
+    const prior = available.get(grant.grantId);
+    if (prior !== undefined && canonical(prior) !== canonical(grant)) {
+      return denied('EFK_AUTHORITY_DENIED', 'one grant id carries conflicting authority', node.nodeId);
+    }
+    available.set(grant.grantId, grant);
+  }
+  const chain: Grant[] = [];
+  const visited = new Set<string>();
+  let current: Grant | undefined = parent;
+  while (current !== undefined && !visited.has(current.grantId)) {
+    if (current.sessionId !== root.sessionId || current.rootAuthorityRef !== root.rootAuthorityRef) {
+      return denied('EFK_AUTHORITY_DENIED', 'grant does not match the session and permission root', node.nodeId);
+    }
+    chain.push(current);
+    visited.add(current.grantId);
+    if (current.grantId === root.grantId) break;
+    current = current.parentGrantRef === null ? undefined : available.get(current.parentGrantRef);
+  }
+  if (chain.at(-1)?.grantId !== root.grantId || (request.sessionId !== undefined && root.sessionId !== request.sessionId)) {
+    return denied('EFK_AUTHORITY_DENIED', 'grant chain does not resolve to the permission root in this session', node.nodeId);
+  }
 
-  const expiresAt = earliestInstant([root.expiresAt, parent.expiresAt]);
+  const expiresAt = earliestInstant(chain.map(grant => grant.expiresAt));
   if (expiresAt !== null && request.now >= expiresAt) {
     return denied('EFK_GRANT_EXPIRED', `authority grant expired at ${expiresAt}`, node.nodeId);
   }
-  if (request.revokedEpoch > Math.min(root.revocationEpoch, parent.revocationEpoch)) {
+  if (chain.some(grant => request.revokedEpoch > grant.revocationEpoch)) {
     return denied('EFK_GRANT_REVOKED', 'authority grant was revoked after it was issued', node.nodeId);
   }
-  if (root.sessionId !== parent.sessionId || (request.sessionId !== undefined && root.sessionId !== request.sessionId)) {
-    return denied('EFK_AUTHORITY_DENIED', 'grant sessionId does not match the delegation session boundary', node.nodeId);
-  }
-  if (parent.grantId === root.grantId) {
-    if (parent.parentGrantRef !== null) {
-      return denied('EFK_AUTHORITY_DENIED', 'root grant cannot carry a parentGrantRef', node.nodeId);
-    }
-  } else if (parent.parentGrantRef !== root.grantId || parent.rootAuthorityRef !== root.rootAuthorityRef) {
-    return denied('EFK_AUTHORITY_DENIED', 'parent grant does not chain to the permission root', node.nodeId);
-  }
-  if (root.maxDelegationDepth < 1 || parent.maxDelegationDepth < 1) {
+  const remainingDepth = Math.min(...chain.map((grant, distance) => grant.maxDelegationDepth - distance));
+  if (remainingDepth < 1) {
     return denied('EFK_AUTHORITY_DENIED', 'delegation depth is exhausted; the grant may not spawn a child', node.nodeId);
   }
 
-  const ceiling = intersectScopes([root.scope, parent.scope, task]);
+  const ceiling = intersectScopes([root.scope, ...chain.slice(0, -1).map(grant => grant.scope), task]);
   const violations = [
     ...scopeViolations(node.scope, ceiling),
-    ...extraCapabilities(node.capabilities, [root.capabilities, parent.capabilities]),
+    ...extraCapabilities(node.capabilities, chain.map(grant => grant.capabilities)),
   ];
-  if (!root.nodeIds.includes(node.nodeId) || !parent.nodeIds.includes(node.nodeId)) {
+  if (chain.some(grant => !grant.nodeIds.includes(node.nodeId))) {
     violations.push(`node:${node.nodeId}`);
   }
   if (violations.length > 0) {
@@ -188,7 +208,7 @@ export function deriveAuthority(request: AuthorityRequest): PolicyResult<Effecti
       },
       capabilities: sortedUnique(node.capabilities),
       nodeIds: [node.nodeId],
-      maxDelegationDepth: Math.min(root.maxDelegationDepth, parent.maxDelegationDepth) - 1,
+      maxDelegationDepth: remainingDepth - 1,
       expiresAt,
       trustDomain,
     },

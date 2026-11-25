@@ -22,6 +22,7 @@ export function fixture() {
   const issuers = { candidate: actor('candidate-service', 'evaluator'), promotion: actor('promotion-service'),
     activation: actor('activation-service'), revocation: actor('permission-root') };
   const registryPorts = { digest, artifacts, issuers, authorize: () => storeOk(true) };
+  const snapshots = new Map();
   let ordinal = 0;
   function material(bytes, overrides = {}) {
     const ref = { protocol: runtime, id: `material-${++ordinal}`, digest: hash(bytes),
@@ -79,10 +80,11 @@ export function fixture() {
       producer: actor('independent-evaluator', 'evaluator'), visibility: 'private' }).ref;
     return { judgement, ref };
   }
-  function decide(kind, rev, evaluation) {
+  function decide(kind, rev, evaluation, activation = null) {
     const d = { protocol: runtime, decisionId: `decision-${ordinal}`, kind,
-      outcome: kind === 'candidate' ? 'validated' : 'promoted', inputs: rev.candidate.contentRefs,
-      contractRef: null, taskEvidenceRef: null, evaluationReceiptRef: evaluation.ref, activationReceiptRef: null,
+      outcome: kind === 'candidate' ? 'validated' : kind === 'promotion' ? 'promoted' : 'active', inputs: rev.candidate.contentRefs,
+      contractRef: null, taskEvidenceRef: null, evaluationReceiptRef: kind === 'activation' ? null : evaluation.ref,
+      activationReceiptRef: activation,
       evaluatorVersion: 'fixture-v1', evaluationProtocolRef: protocolRef, reasons: [], evidenceRefs: [],
       feedbackVisibility: 'internal', issuer: issuers[kind], capabilityJudgement: kind === 'candidate' ? evaluation.judgement : null };
     const decisionRef = material(canonical(d), { schema: { name: 'DecisionRecord', version: '1.1.0', digest: hash('DecisionRecord') },
@@ -92,13 +94,30 @@ export function fixture() {
   function promote(rev) {
     const e = evaluation(rev); decide('candidate', rev, e); decide('promotion', rev, e); return rev;
   }
+  function activate(rev, evaluationRef) {
+    const asset = rev.candidate.asset;
+    const previousSnapshot = snapshots.get(asset.assetId) ?? material('base fixture snapshot').ref;
+    const newSnapshot = material(`confirmed snapshot ${asset.assetId} ${asset.revision}`).ref;
+    const receipt = { protocol: runtime, asset, evaluationRef, hostSessionId: context.hostSessionId,
+      scope, previousSnapshot, newSnapshot, authorizationRef: 'fixture-activate', actualStatus: 'active' };
+    const ref = material(canonical(receipt), { schema: { name: 'ActivationReceipt', version: '1.1.0', digest: hash('ActivationReceipt') },
+      producer: actor('fixture-host', 'host-adapter') }).ref;
+    decide('activation', rev, { ref: evaluationRef }, ref);
+    snapshots.set(asset.assetId, newSnapshot);
+    return rev;
+  }
   function revoke(rev) {
     const evidenceRef = material('regression evidence', { producer: issuers.revocation }).ref;
     input.registry = unwrap(revokeRevision(input.registry, { asset: rev.candidate.asset, evidenceRef,
       authorizationRef: 'revoke-grant', at: context.at }, registryPorts));
   }
-  const add = (id, bytes, deps, edits) => promote(stage(revision(id, bytes, deps, edits)));
+  function qualify(rev) {
+    const e = evaluation(rev);
+    decide('candidate', rev, e); decide('promotion', rev, e);
+    return activate(rev, e.ref);
+  }
+  const add = (id, bytes, deps, edits) => qualify(stage(revision(id, bytes, deps, edits)));
   const baseline = () => unwrap(buildContextPacket(input.taskContract, input.role, input.baseInputs, input.window, ports));
   const retrieve = () => unwrap(retrieveContext(input, ports));
-  return { input, ports, registryPorts, material, revision, stage, promote, decide, evaluation, revoke, add, baseline, retrieve };
+  return { input, ports, registryPorts, material, revision, stage, promote, qualify, decide, evaluation, revoke, add, baseline, retrieve };
 }

@@ -21,9 +21,10 @@ function checked<T>(result: StoreResult<T>): T {
   if (!result.ok) throw new EvoFenceError(result.error.code, 'Session review could not read the supplied evidence.');
   return result.value;
 }
-function object(value: unknown, keys: readonly string[]): Record<string, unknown> {
+function object(value: unknown, keys: readonly string[], optional: readonly string[] = []): Record<string, unknown> {
   if (value === null || typeof value !== 'object' || Array.isArray(value)
-    || Object.keys(value).length !== keys.length || !keys.every(k => Object.hasOwn(value, k))) invalid();
+    || !keys.every(k => Object.hasOwn(value, k))
+    || Object.keys(value).some(k => !keys.includes(k) && !optional.includes(k))) invalid();
   return value as Record<string, unknown>;
 }
 function array(value: unknown): unknown[] { if (!Array.isArray(value)) invalid(); return value; }
@@ -115,12 +116,14 @@ export function openReviewExport(input: unknown) {
   }
   const registry = rawRegistry as unknown as RegistrySnapshot;
   for (const [index, item] of array(rawRegistry.history).entries()) {
-    const e = object(item, ['sequence', 'asset', 'at', 'state', 'evidenceRef', 'context', 'expiresAt']);
+    const e = object(item, ['sequence', 'asset', 'at', 'state', 'evidenceRef', 'context', 'expiresAt'], ['decisionMode', 'trialExpiresAt']);
     wire('AssetRef', e.asset); wire('Instant', e.at);
     if (e.sequence !== index || !['staged', 'validated', 'promoted', 'active', 'revoked'].includes(e.state as string)) invalid();
     if (e.evidenceRef !== null) wire('ArtifactRef', e.evidenceRef);
     if (e.context !== null) checked(validateContext(e.context as QualificationContext));
     if (e.expiresAt !== null) wire('Instant', e.expiresAt);
+    if (e.decisionMode !== undefined && e.decisionMode !== 'confirmatory' && e.decisionMode !== 'trial') invalid();
+    if (e.trialExpiresAt !== undefined) wire('Instant', e.trialExpiresAt);
     if (!registry.revisions.some(r => canonical(r.candidate.asset) === canonical(e.asset))) invalid();
   }
   checked(validateRegistryHistory(registry, { artifacts }));

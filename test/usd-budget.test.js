@@ -65,9 +65,12 @@ function budgetedContext(result, observedCostMicros = 0) {
       runId: 'pi-usd-fixture',
       adapter: 'pi',
       config: {},
+      contract: { budgets: { max_iterations: 1, max_wall_clock_ms: 60_000,
+        max_failed_candidates: 2, max_consecutive_no_improvement: 2, max_tokens: null, max_usd: 1 } },
+      limitIterations: 1, wallClockLimit: 60_000, deadlineAt: Date.now() + 60_000, canTerminateProcessTree: true,
       tokenLimit: null,
       costLimitMicros: 1_000_000,
-      state: { observedTokens: 0, observedCostMicros, costTotalUnknown: false },
+      state: { observedTokens: 0, observedCostMicros, costTotalUnknown: false, failureCount: 0, noImprovementCount: 0 },
       outcome: {},
       adapterRunner: async () => {
         launches += 1;

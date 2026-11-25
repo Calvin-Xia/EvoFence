@@ -38,6 +38,7 @@ export interface PromoteInput {
   readonly ruleId: string;
   readonly temporary: boolean;
   readonly mode?: DecisionMode;
+  readonly trialExpiresAt?: number;
   readonly context: QualificationContext;
 }
 export interface ActivateInput {
@@ -56,6 +57,8 @@ export interface PromotionRecord {
   readonly promotionId: string;
   readonly requestDigest: string;
   readonly mode: 'promotion' | 'rollback';
+  readonly decisionMode?: DecisionMode;
+  readonly trialExpiresAt?: number;
   readonly restoreBase?: boolean;
   readonly previous: AssetPointer;
   readonly asset: AssetRef;

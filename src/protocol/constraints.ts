@@ -167,7 +167,7 @@ function checkEffect(record: Record<string, unknown>, at: string): { keyword: st
   const allowContext = kind === 'host.agent' || kind === 'host.delegate';
   const allowTool = kind === 'host.tool';
   const allowDelegate = kind === 'host.delegate';
-  const allowTargets = kind === 'host.cancel' || kind === 'host.reconcile';
+  const allowTargets = kind === 'host.cancel' || kind === 'host.reconcile' || kind === 'timer.wait';
   const allowActivate = kind === 'host.activate';
   if (!allowContext && payload.context !== null) return failVariant(`${at}.payload`, `${String(kind)} forbids non-null context`);
   if (!allowTool && (payload.toolName !== null || payload.argumentsRef !== null)) {
@@ -177,6 +177,15 @@ function checkEffect(record: Record<string, unknown>, at: string): { keyword: st
   if (!allowTargets && targetIds.length > 0) return failVariant(`${at}.payload`, `${String(kind)} forbids non-empty targetIds`);
   if (!allowActivate && (payload.assetRef !== null || payload.previousSnapshot !== null)) {
     return failVariant(`${at}.payload`, `${String(kind)} forbids non-null assetRef/previousSnapshot`);
+  }
+  if (allowContext && payload.context === null) return failVariant(`${at}.payload.context`, `${String(kind)} requires context`);
+  if (allowTool && (payload.toolName === null || payload.argumentsRef === null)) {
+    return failVariant(`${at}.payload`, 'host.tool requires toolName and argumentsRef');
+  }
+  if (allowDelegate && payload.graphRef === null) return failVariant(`${at}.payload.graphRef`, 'host.delegate requires graphRef');
+  if (allowTargets && targetIds.length === 0) return failVariant(`${at}.payload.targetIds`, `${String(kind)} requires targetIds`);
+  if (allowActivate && (payload.assetRef === null || payload.previousSnapshot === null)) {
+    return failVariant(`${at}.payload`, 'host.activate requires assetRef and previousSnapshot');
   }
   return null;
 }

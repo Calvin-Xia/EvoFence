@@ -8,6 +8,8 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { testLoaderArgs } from '../scripts/probes/loader-support.mjs';
 import { exportLegacy, readHistoricalImport } from '../dist/storage/legacy/index.js';
+import { createSqliteEventStore } from '../dist/storage/index.js';
+import { openSqliteDatabase } from '../dist/storage/sqlite-driver.js';
 import { stringify } from 'yaml';
 
 import { decode } from '../dist/protocol/index.js';
@@ -113,13 +115,14 @@ test('protocol: nested protocol mismatches return EFK_PROTOCOL_UNSUPPORTED and c
     idempotencyKey: 'idem-1',
     binding: graphBinding('n1'),
     authorityRef: 'grant-1',
-    reservationRef: null,
+    reservationRef: 'r-1',
     leases: [],
     inputRefs: [badRef],
     deadline: 5000,
     kind: 'host.agent',
     payload: {
-      context: null, toolName: null, argumentsRef: null, graphRef: null,
+      context: { inputRefs: [], maxTokens: 32, preserveHostResources: true, isolation: 'current' },
+      toolName: null, argumentsRef: null, graphRef: null,
       targetIds: [], assetRef: null, previousSnapshot: null, deliveryGuarantee: 'none',
     },
   };
@@ -131,7 +134,7 @@ test('protocol: nested protocol mismatches return EFK_PROTOCOL_UNSUPPORTED and c
     ...baseEffect,
     kind: 'host.activate',
     inputRefs: [],
-    payload: { ...baseEffect.payload, assetRef: badAssetRef, previousSnapshot: validArtifact },
+    payload: { ...baseEffect.payload, context: null, assetRef: badAssetRef, previousSnapshot: validArtifact },
   });
   assert.equal(nestedAssetErr.ok, false);
   assert.equal(nestedAssetErr.error.code, 'EFK_PROTOCOL_UNSUPPORTED');
@@ -271,11 +274,13 @@ test('kernel scheduler, policy, evaluation, and projection fixes', () => {
   assert.equal(findClaim([claim], 'n1', 1, 1), undefined);
   assert.equal(findClaim([claim], 'n1', 2, 2), undefined);
   assert.equal(findClaim([claim], 'n1', 2, 1)?.claimId, 'c-1');
-  assert.equal(classifyClaim(claim, emptyLeases, 5000, false), 'live');
+  assert.equal(classifyClaim({ ...claim, noLeaseDeadline: 5001 }, emptyLeases, 5000, false), 'live');
+  assert.equal(classifyClaim({ ...claim, noLeaseDeadline: 5000 }, emptyLeases, 5000, false), 'claim-expired');
   assert.equal(classifyClaim(claim, emptyLeases, 5000, true), 'claim-without-lease');
   const gClaim = compiledScheduler(schedGraph({ nodes: [schedNode('n1', { terminal: true })] }));
   const frontierClaim = [{ nodeId: 'n1', kind: 'agent', state: 'leased', readiness: { state: 'ready', binding: null }, disposition: 'claimed' }];
-  assert.equal(liveAttemptClaims(frontierClaim, { revision: 1, claims: [{ ...claim, binding: { ...claim.binding, epoch: 1 } }], leases: emptyLeases }, 5000, gClaim).length, 1);
+  const liveClaim = { ...claim, noLeaseDeadline: 5001, binding: { ...claim.binding, epoch: 1 } };
+  assert.equal(liveAttemptClaims(frontierClaim, { revision: 1, claims: [liveClaim], leases: emptyLeases }, 5000, gClaim).length, 1);
 
   const f1 = advanceFairness(emptyFairness(), ['n1'], ['n2'], ['n2']);
   assert.equal(f1.dispatches.n1, 1);
@@ -388,7 +393,7 @@ test('runtime: single admission denial skips node without aborting siblings, deg
       nA: {
         kind: 'timer.wait',
         inputRefs: [],
-        payload: { context: null, toolName: null, argumentsRef: null, graphRef: null, targetIds: [], assetRef: null, previousSnapshot: null, deliveryGuarantee: 'none' },
+        payload: { context: null, toolName: null, argumentsRef: null, graphRef: null, targetIds: ['timer-nA'], assetRef: null, previousSnapshot: null, deliveryGuarantee: 'none' },
       },
     },
   };
@@ -436,7 +441,8 @@ test('runtime: single admission denial skips node without aborting siblings, deg
     authorityRef: g.grantId, reservationRef: 'r1',
     leases: [{ resourceId: 'res-1', ownerClaimId: 'c1', epoch: 1, fencingToken: 1, expiresAt: 5000 }],
     inputRefs: [], deadline: 5000, kind: 'host.agent',
-    payload: { context: null, toolName: null, argumentsRef: null, graphRef: null, targetIds: [], assetRef: null, previousSnapshot: null, deliveryGuarantee: 'none' },
+    payload: { context: { inputRefs: [], maxTokens: 32, preserveHostResources: true, isolation: 'current' },
+      toolName: null, argumentsRef: null, graphRef: null, targetIds: [], assetRef: null, previousSnapshot: null, deliveryGuarantee: 'none' },
   };
   assert.equal(verifyEffect(eff, { grants: [g], now: 1000, currentEpoch: 1 }).error.code, 'EFK_AUTHORITY_DENIED');
   assert.equal(verifyEffect(eff, { grants: [g], now: 1000 }).error.code, 'EFK_LEASE_STALE');
@@ -518,6 +524,49 @@ test('storage: durable SQLite EventStore/ArtifactStore/SnapshotStore persist acr
     try { storage2?.close(); } catch { /* ignore cleanup close */ }
     rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
+});
+
+test('SQLite publishes a racing revision only from the connection that commits it', t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'efk-sqlite-race-'));
+  const filename = path.join(dir, 'journal.db');
+  const dbA = openSqliteDatabase(filename);
+  const b = createSqliteEventStore({ filename, digest: digestPort });
+  t.after(() => {
+    dbA.close();
+    b.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const payload = { binding: null, objectRef: null, before: null, after: null,
+    effectId: null, decisionId: null, changedIds: [], error: null };
+  const request = (sessionId, requestId) => ({
+    sessionId, requestId, expectedRevision: 0, epoch: 1, effects: [], receipts: [],
+    events: [{ protocol: PROTOCOL, eventId: requestId, sessionId, epoch: 1, causedBy: requestId,
+      type: 'session.paused', visibility: 'internal', payload }],
+  });
+  let race = () => {};
+  const a = createSqliteEventStore({ db: dbA, digest: { digest(bytes) { race(); return sha(bytes); } } });
+  const create = id => unwrap(a.createSession({ sessionId: id, epoch: 1, protocol: PROTOCOL }));
+
+  create('race');
+  race = () => {
+    race = () => {};
+    unwrap(b.append(request('race', 'winner')));
+  };
+  const conflict = a.append(request('race', 'rolled-back'));
+  assert.equal(conflict.error.code, 'EFK_REVISION_CONFLICT');
+  const committed = unwrap(b.exportSession('race'));
+  assert.deepEqual(committed.events.map(event => event.eventId), ['winner']);
+  assert.deepEqual(unwrap(a.exportSession('race')), committed);
+  assert.deepEqual(unwrap(a.outbox('race')), unwrap(b.outbox('race')));
+
+  create('outer-rollback');
+  assert.throws(dbA.transaction(() => {
+    unwrap(a.append(request('outer-rollback', 'savepoint')));
+    assert.equal(unwrap(a.exportSession('outer-rollback')).events[0].eventId, 'savepoint');
+    throw new Error('rollback caller transaction');
+  }), /rollback caller transaction/);
+  unwrap(b.append(request('outer-rollback', 'after-rollback')));
+  assert.deepEqual(unwrap(a.exportSession('outer-rollback')), unwrap(b.exportSession('outer-rollback')));
 });
 
 test('workspace & bridge: SessionService composes with WorkspaceProvider, git prepare leaves zero leaked worktrees, Windows stage executable mode keeps zero false diffs, bridge handles brackets and ancestor symlinks', async () => {

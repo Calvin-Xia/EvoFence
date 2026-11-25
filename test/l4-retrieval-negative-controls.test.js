@@ -12,10 +12,10 @@ const root = fileURLToPath(new URL('../', import.meta.url));
 const controls = [
   { id: 'qualification-bypass', dod: 'DoD1', file: 'selection',
     title: 'DoD1 qualification rejects unverified and metadata-mismatched experience before material reads',
-    from: 'if (!q.ok || !q.value.eligible)', to: 'if (!q.ok)' },
+    from: 'if (!q.ok || !q.value.eligible || !q.value.usable)', to: 'if (!q.ok)' },
   { id: 'revocation-bypass', dod: 'DoD1', file: 'rejection',
     title: 'cp3 revocation propagation removes transitive dependents on the next retrieval without stale injection',
-    from: 'if (!q.ok || !q.value.eligible)', to: 'if (!q.ok)' },
+    from: 'if (!q.ok || !q.value.eligible || !q.value.usable)', to: 'if (!q.ok)' },
   { id: 'empty-injection', dod: 'DoD2', file: 'context',
     title: 'DoD2 empty registry returns exact base execution with reproducible non-free overhead',
     from: "mode: assets.length === 0 ? 'base' : 'candidate'", to: "mode: 'candidate'" },

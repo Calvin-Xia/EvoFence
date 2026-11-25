@@ -5,16 +5,16 @@ import { compareClaims } from './claim.js';
 import { declarationsOf } from './resources.js';
 import type { Claim, FrontierEntry, LeaseTable, SchedulerState } from './types.js';
 
-export type ClaimActivity = 'live' | 'lease-expired' | 'claim-without-lease';
+export type ClaimActivity = 'live' | 'lease-expired' | 'claim-without-lease' | 'claim-expired';
 
 /** Owner identity alone is insufficient: resource-declaring nodes need a live grant matching this attempt's epoch. */
 export function classifyClaim(
   claim: Claim,
   table: LeaseTable,
   now: Instant,
-  needsLease = true,
+  needsLease = claim.noLeaseDeadline === undefined,
 ): ClaimActivity {
-  if (!needsLease) return 'live';
+  if (!needsLease) return claim.noLeaseDeadline !== undefined && claim.noLeaseDeadline > now ? 'live' : 'claim-expired';
   const owned = table.grants.filter(
     (grant) => grant.ownerClaimId === claim.claimId && grant.epoch === claim.binding.epoch,
   );
@@ -34,7 +34,7 @@ export function liveAttemptClaims(
   ).map((entry) => entry.nodeId));
   return state.claims.filter((claim) => {
     if (!nodes.has(claim.binding.nodeId)) return false;
-    const needsLease = graph === undefined ? true : declarationsOf(graph, claim.binding.nodeId).length > 0;
+    const needsLease = graph === undefined ? undefined : declarationsOf(graph, claim.binding.nodeId).length > 0;
     return classifyClaim(claim, state.leases, now, needsLease) === 'live';
   }).sort(compareClaims);
 }
@@ -47,7 +47,7 @@ export interface ReclaimTransition {
 }
 
 /**
- * Explicitly retire claims with no live lease, including claims that never owned a lease.
+ * Explicitly retire claims whose lease or resource-free deadline has expired.
  * Any matching live lease retains its claim. Expired grants and fencing history are untouched.
  * This pure transition needs the caller's store CAS; it neither reconciles unknown external
  * effects nor releases unknown usage reservations. Retry still needs journal approval and a new

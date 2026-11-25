@@ -1,6 +1,6 @@
 import type { ErrorCode } from '../../protocol/index.js';
 import type { ArtifactStore } from '../../kernel/artifacts/index.js';
-import type { AssetRef, Qualification, QualificationContext, RegistrySnapshot } from '../assets/index.js';
+import type { AssetRef, DecisionMode, Qualification, QualificationContext, RegistrySnapshot } from '../assets/index.js';
 import type { BoundedContextPacket, ContextArtifact, ContextInputs, ContextPorts, ContextRole, WindowBudget } from '../context/index.js';
 
 export type AssetIdentity = Pick<AssetRef, 'assetId' | 'revision' | 'digest'>;
@@ -37,11 +37,13 @@ export interface RetrievalInput {
   readonly context: QualificationContext;
   readonly taskContract: unknown;
   readonly role: ContextRole;
-  /** Base plan excludes asset content. When materials is omitted or autoHydrate=true, admitted refs hydrate automatically. */
+  /** Base plan excludes asset content. Auto hydration requires an explicit opt-in. */
   readonly baseInputs: ContextInputs;
   readonly materials?: readonly ContextArtifact[];
   readonly autoHydrate?: boolean;
+  /** @deprecated Retrieval always requires active assets. */
   readonly requireActive?: boolean;
+  readonly mode?: DecisionMode;
   readonly query?: string;
   readonly feedback?: FeedbackStore | readonly AssetUsageStats[];
   readonly window: WindowBudget;

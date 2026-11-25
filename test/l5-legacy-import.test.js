@@ -130,7 +130,7 @@ test('cp2 actual process termination before publication recovers through explici
   writeFileSync(loader, `export async function load(url, context, nextLoad) {
     const result = await nextLoad(url, context);
     if (!url.endsWith('/dist/storage/legacy/importer.js')) return result;
-    const from = 'linkSync(staging, file);', source = String(result.source);
+    const from = 'renameSync(staging, file);', source = String(result.source);
     if (source.split(from).length !== 2) throw Error('termination injection site absent');
     return { ...result, source: source.replace(from, 'process.exit(73);') };
   }`);
@@ -149,7 +149,7 @@ test('cp2 actual process termination before publication recovers through explici
   assert.equal(unwrap(importLegacy(f.bundle, f.archive, 333)).disposition, 'duplicate');
   assert.equal(hash(readFileSync(module)), before);
   assert.equal(hash(readFileSync(f.file)), f.bundle.source.digest);
-  t.diagnostic(JSON.stringify({ phase: 'after-fsync-before-link', exit: killed.status, pendingCount: interrupted.length,
+  t.diagnostic(JSON.stringify({ phase: 'after-fsync-before-rename', exit: killed.status, pendingCount: interrupted.length,
     retry: retry.disposition, moduleUnchanged: true, sourceUnchanged: true }));
 });
 test('cp3 source directory, namespace links and source hardlinks never become write targets', t => {

@@ -7,6 +7,7 @@
  */
 import { accessSync, constants, statSync } from 'node:fs';
 import path from 'node:path';
+import { EvoFenceError } from './exec/errors.js';
 
 function isFileSync(target: string): boolean {
   try {
@@ -49,7 +50,7 @@ export function resolveExecutableOnPath(command: string): string | null {
   }
   const exts = path.extname(target)
     ? ['']
-    : (process.env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean);
+    : [...new Set(['.EXE', '.COM', ...(process.env.PATHEXT ?? '.BAT;.CMD').split(';').filter(Boolean)])];
   const dirs = hasSep ? [''] : (process.env.PATH ?? '').split(path.delimiter).filter(Boolean);
   for (const dir of dirs) {
     const base = hasSep ? target : path.join(dir, target);
@@ -87,6 +88,8 @@ export interface PreparedLaunch {
   readonly command: string;
   readonly args: string[];
   readonly shell: boolean;
+  readonly windowsVerbatimArguments?: boolean;
+  readonly env?: Readonly<Record<string, string>>;
 }
 
 /**
@@ -110,6 +113,9 @@ export function prepareProcessLaunch(command: string, args: string[], shell: boo
     const line = [command, ...args].map(quotePosixShellArg).join(' ');
     return { command: line, args: [], shell: true };
   }
+  if ([resolved, ...args].some(value => /[\x00-\x1f]/.test(value))) {
+    throw new EvoFenceError('INVALID_PROCESS_ARGUMENT', 'Windows command lines cannot carry control characters as literal arguments.');
+  }
   const quotedCmd = quoteWinShellCommand(resolved);
   const escapedArgs = args.map((arg) => {
     const argvQuoted = quoteWinArgv(arg);
@@ -117,6 +123,19 @@ export function prepareProcessLaunch(command: string, args: string[], shell: boo
     const once = escapeWinCmdMeta(argvQuoted);
     return isWinBatch ? escapeWinCmdMeta(once) : once;
   });
+  if (isWinBatch) {
+    if (resolved.includes('"')) throw new EvoFenceError('INVALID_PROCESS_ARGUMENT', 'Invalid Windows batch entry path.');
+    // Expand these values once, after cmd has read its switches. A '%' in the path is
+    // data, and delayed expansion stays disabled even when enabled in the host profile.
+    const shell = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'cmd.exe');
+    const line = escapedArgs.length === 0 ? '"%EVOFENCE_BATCH_ENTRY%"' : '"%EVOFENCE_BATCH_ENTRY%" %EVOFENCE_BATCH_ARGUMENTS%';
+    return { command: shell, args: ['/d', '/s', '/v:off', '/c', `"${line}"`], shell: false,
+      windowsVerbatimArguments: true,
+      env: { EVOFENCE_BATCH_ENTRY: resolved, EVOFENCE_BATCH_ARGUMENTS: escapedArgs.join(' ') } };
+  }
+  if (/[!%]/.test(resolved) || args.some(arg => /[!%]/.test(arg))) {
+    throw new EvoFenceError('INVALID_PROCESS_ARGUMENT', 'Windows shell arguments with variable-expansion markers require a direct executable.');
+  }
   return {
     command: [quotedCmd, ...escapedArgs].join(' '),
     args: [],

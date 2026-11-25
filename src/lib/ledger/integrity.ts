@@ -57,6 +57,7 @@ export function verifyProjectionConsistency(
         !payload
         || typeof payload.generation_id !== 'string'
         || typeof payload.run_id !== 'string'
+        || record.run_id !== payload.run_id
         || typeof payload.sha !== 'string'
         || typeof payload.parent_sha !== 'string'
         || typeof payload.created_at !== 'string'

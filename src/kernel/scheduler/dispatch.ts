@@ -22,6 +22,7 @@
  */
 import { reserve, settle } from '../policy/index.js';
 import type { BudgetLedger, BudgetTransition, RequestRole } from '../policy/index.js';
+import { asInstant } from '../../protocol/index.js';
 import { liveAttemptClaims } from './activity.js';
 import { claimFor, claimIdFor, recordClaim } from './claim.js';
 import { advanceFairness, orderFrontier } from './fairness.js';
@@ -212,7 +213,8 @@ export function dispatchRound(input: DispatchInput): DispatchRound {
     }
 
     budget = reservation.ledger;
-    const claim = claimFor(binding, input.now);
+    const noLeaseDeadline = declarations.length === 0 ? asInstant(input.now + (input.claimTtlMs ?? input.leaseTtlMs)) : undefined;
+    const claim = claimFor(binding, input.now, noLeaseDeadline);
     state = recordClaim({ ...state, leases: leaseAttempt.leases }, claim);
     dispatched.push(entry.nodeId);
     decisions.push({

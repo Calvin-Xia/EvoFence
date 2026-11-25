@@ -5,11 +5,10 @@ import { canonical } from '../../kernel/store/index.js';
 import { DSH_CAPABILITIES, capabilityGapError, contextRequirements, err, judgeRequirements, ok,
   requiredCapabilities, usageIsComplete, type ContextPlan, type Effect, type HostPort, type HostResult,
   type HostGuarantee, type Receipt, type ReconcileOutcome } from '../../runtime/host-port/index.js';
-import { resolveMaxPreSteps } from './composition.js';
-import { healthy, stopEvolution, unexpected } from './health.js';
+import { agentRegistered, healthy, stopEvolution, unexpected } from './health.js';
 import { identity, invocationUsage, nativeBoard, reservedUsage } from './mapping.js';
 import { saveRecoverySnapshot } from './recovery.js';
-import type { DshComposition, DshSession, NativeContext, RunningEffect } from './types.js';
+import type { DshComposition, DshSession, NativeContext, NativeExecution, NativeToolResult, RunningEffect } from './types.js';
 
 export function contextPacket(composition: DshComposition, plan: ContextPlan): HostResult<string[]> {
   if (plan.isolation === 'fresh') return err(fail('EFK_CAPABILITY_UNSUPPORTED', 'fresh context requires the explicit delegation binding'));
@@ -24,23 +23,40 @@ export function contextPacket(composition: DshComposition, plan: ContextPlan): H
   return ok(packet);
 }
 function receipt(session: DshSession, composition: DshComposition, effect: Effect, status: Receipt['status'],
-  invocation: string | null, observability: string[], error: Receipt['error'] = null, allowMultiStep = false): Receipt {
+  invocation: string | null, observability: string[], error: Receipt['error'] = null): Receipt {
   return { protocol: effect.protocol, receiptId: identity(composition, 'dsh-receipt', [effect.effectId, status, invocation]),
     effectId: effect.effectId, hostInvocationId: invocation, binding: effect.binding,
-    status, artifactRefs: [], usage: reservedUsage(effect, session.usages.get(effect.effectId) ?? [], allowMultiStep), observability, error };
+    status, artifactRefs: [], usage: reservedUsage(effect, session.usages.get(effect.effectId) ?? []), observability, error };
 }
 function toolHookCovered(running: RunningEffect, callId: string): boolean {
   if (!running.toolResults.has(callId)) return false;
-  if (running.toolGates.has(callId)) return true;
+  if (running.toolChecks.has(callId)) return true;
   // Earlier host tools/pre-execute policy may deny/cancel before our listener; that records an error result without dispatch.
   return running.toolErrorResults.has(callId) && !running.toolDispatched.has(callId);
 }
+async function executeNativeTool(tools: NativeContext['tools'],
+  execution: NativeExecution & { agent: DshSession['agent'] }, rawArguments: string): Promise<NativeToolResult> {
+  const { agent, signal, callId, name } = execution;
+  const { results } = await tools.execute({ agent, signal,
+    calls: [{ type: 'tool-call', id: callId, name, arguments: rawArguments }] });
+  if (results.length !== 1 || results[0].callId !== callId) {
+    throw new Error('DSH tool batch did not return exactly the admitted call');
+  }
+  return results[0].result;
+}
 export function createDshHost(ctx: NativeContext, composition: DshComposition, getSession: () => DshSession): HostPort {
-  const maxPreSteps = resolveMaxPreSteps(composition);
-  const allowMultiStep = maxPreSteps > 1;
+  function saveReceipt(session: DshSession, result: Receipt): Receipt {
+    session.receipts.set(result.effectId, result);
+    const saved = saveRecoverySnapshot(composition, session);
+    if (saved.ok) return result;
+    stopEvolution(session, composition, saved.error);
+    const unknown = { ...result, status: 'unknown' as const, error: saved.error };
+    session.receipts.set(result.effectId, unknown);
+    return unknown;
+  }
   function sessionFor(id: string): HostResult<DshSession> {
     const session = getSession();
-    if (session.request.sessionId !== id || ctx.agents.get(session.agent.id) !== session.agent) {
+    if (session.request.sessionId !== id || !agentRegistered(ctx, session.agent)) {
       return err(fail('EFK_HOST_SESSION_MISMATCH', 'native session identity is no longer current', [id]));
     }
     const health = healthy(session);
@@ -92,7 +108,7 @@ export function createDshHost(ctx: NativeContext, composition: DshComposition, g
         const outcome = await host.cancel({ sessionId: effect.binding.sessionId, targetIds: effect.payload.targetIds });
         if (!outcome.ok) return outcome;
         return ok(receipt(session, composition, effect, outcome.value.status, null,
-          outcome.value.targets.flatMap(t => t.observability), outcome.value.error, allowMultiStep));
+          outcome.value.targets.flatMap(t => t.observability), outcome.value.error));
       }
       if (session.agent.status !== 'idle' || session.running !== null) {
         return err(fail('EFK_REVISION_CONFLICT', 'native session is busy; continue after its ordinary work settles', [session.agent.id]));
@@ -101,12 +117,18 @@ export function createDshHost(ctx: NativeContext, composition: DshComposition, g
       // native maxTokens is a real budget gap, not permission to replace the user's model options.
       if (effect.kind === 'host.agent' && (session.agent.options.maxTokens === undefined
         || session.agent.options.maxTokens > session.request.policy.maxOutputTokens)) {
-        return err(fail('EFK_BUDGET_NOT_AUTHORIZED', 'existing native output limit exceeds the session budget', [effect.effectId]));
+        const nativeMax = session.agent.options.maxTokens;
+        return err(fail('EFK_BUDGET_NOT_AUTHORIZED',
+          nativeMax === undefined
+            ? 'the native agent has no bounded output limit; set that agent\'s maxTokens within the session budget before EvoFence dispatch'
+            : `native agent maxTokens ${nativeMax} exceeds the session output budget ${session.request.policy.maxOutputTokens}`,
+          [effect.effectId]));
       }
       if (effect.payload.context !== null) {
         const injected = await host.context({ sessionId: effect.binding.sessionId, plan: effect.payload.context as unknown as ContextPlan });
         if (!injected.ok) return injected;
       }
+      let toolArguments = '';
       let args: unknown;
       if (effect.kind === 'host.tool') {
         const bytes = readArtifact(effect.payload.argumentsRef as ConsumerArtifact, 'author', composition.ports.clock.now(), composition.ports.artifacts);
@@ -116,13 +138,14 @@ export function createDshHost(ctx: NativeContext, composition: DshComposition, g
           if (!(error instanceof SyntaxError)) throw error;
           return err(fail('EFK_SCHEMA_INVALID', 'native tool arguments are not JSON', [effect.effectId]));
         }
+        toolArguments = bytes.value;
       }
       const controller = new AbortController();
       const running: RunningEffect = { effect, fromSeq: session.agent.session.snapshotEvents().length, controller,
-        preSteps: 0, toolGates: new Set(), toolDispatched: new Set(), toolErrorResults: new Set(), toolResults: new Set(), eventSeqs: new Set() };
+        preSteps: 0, requests: 0, toolChecks: new Set(), toolApprovals: new WeakMap(),
+        toolDispatched: new Set(), toolErrorResults: new Set(), toolResults: new Set(), eventSeqs: new Set() };
       session.running = running;
       session.dispatched.set(effect.idempotencyKey, signature);
-      saveRecoverySnapshot(ctx, composition, session);
       try {
         let status: Receipt['status'];
         let nativeId: string | null;
@@ -138,26 +161,24 @@ export function createDshHost(ctx: NativeContext, composition: DshComposition, g
           const usage = invocationUsage(session, composition, events);
           if (!usage.ok) {
             stopEvolution(session, composition, usage.error);
-            const failedReceipt = receipt(session, composition, effect, 'unknown', nativeId, observability, usage.error, allowMultiStep);
-            session.receipts.set(effect.effectId, failedReceipt);
-            saveRecoverySnapshot(ctx, composition, session);
-            return ok(failedReceipt);
+            const failedReceipt = receipt(session, composition, effect, 'unknown', nativeId, observability, usage.error);
+            return ok(saveReceipt(session, failedReceipt));
           }
           session.usages.set(effect.effectId, usage.value);
-          if (usage.value.length > maxPreSteps) stopEvolution(session, composition,
+          if (usage.value.length > 1) stopEvolution(session, composition,
             fail('EFK_USAGE_INCOMPLETE', 'multiple native invocations cannot settle one reserved request; reconcile and re-authorize', [effect.effectId]));
           status = end?.data.reason?.kind === 'completed' ? 'completed' : end?.data.reason?.kind === 'aborted' ? 'cancelled'
             : end?.data.reason?.kind === 'error' ? 'failed' : 'unknown';
           // A removed callback is reachable even with a healthy native loop. Transcript outcome
           // alone cannot confirm our policy/context path; pause, preserve the actual host log.
-          if (running.preSteps < 1 || running.preSteps > maxPreSteps || events.some(e => !running.eventSeqs.has(e.seq))
+          if (running.preSteps !== 1 || (invoked && running.requests !== 1) || events.some(e => !running.eventSeqs.has(e.seq))
             || events.some(e => e.type === 'tool/call' && !toolHookCovered(running, e.data.callId!))) {
             unexpected(session, composition, 'hook-coverage');
           }
         } else {
           nativeId = identity(composition, 'dsh-tool', [session.agent.id, effect.effectId]);
-          const execution = ctx.tools.execute({ agent: session.agent, callId: nativeId, name: effect.payload.toolName!,
-            arguments: args, signal: controller.signal });
+          const execution = executeNativeTool(ctx.tools, { agent: session.agent,
+            callId: nativeId, name: effect.payload.toolName!, arguments: args, signal: controller.signal }, toolArguments);
           running.done = execution.then(() => undefined, () => undefined);
           const result = await execution;
           status = controller.signal.aborted && result.isError ? 'cancelled' : result.isError ? 'failed' : 'completed';
@@ -165,16 +186,12 @@ export function createDshHost(ctx: NativeContext, composition: DshComposition, g
           observability.push(nativeId);
         }
         if (session.fault !== null || session.disposed) status = 'unknown';
-        const result = receipt(session, composition, effect, status, nativeId, observability, session.fault, allowMultiStep);
-        session.receipts.set(effect.effectId, result);
-        saveRecoverySnapshot(ctx, composition, session);
-        return ok(result);
+        const result = receipt(session, composition, effect, status, nativeId, observability, session.fault);
+        return ok(saveReceipt(session, result));
       } catch {
         const error = unexpected(session, composition, 'native-execute');
-        const result = receipt(session, composition, effect, 'unknown', null, [], error, allowMultiStep);
-        session.receipts.set(effect.effectId, result);
-        saveRecoverySnapshot(ctx, composition, session);
-        return ok(result);
+        const result = receipt(session, composition, effect, 'unknown', null, [], error);
+        return ok(saveReceipt(session, result));
       } finally { session.running = null; session.contextText = []; }
     },
     async usage(request) {

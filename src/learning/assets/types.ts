@@ -63,6 +63,8 @@ export interface RegistryEvent {
   readonly sequence: number; readonly asset: AssetRef; readonly at: number; readonly state: AssetState;
   readonly evidenceRef: ArtifactRef | null; readonly context: QualificationContext | null;
   readonly expiresAt: number | null;
+  readonly decisionMode?: DecisionMode;
+  readonly trialExpiresAt?: number;
 }
 /** Trusted, journal-derived snapshot. Plans must be committed by the caller's command/CAS path. */
 export interface RegistrySnapshot {
@@ -85,4 +87,5 @@ export interface DecisionInput {
   readonly asset: AssetRef; readonly decisionRef: ArtifactRef;
   readonly context: QualificationContext; readonly at: number;
   readonly mode?: DecisionMode;
+  readonly trialExpiresAt?: number;
 }

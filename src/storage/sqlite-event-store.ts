@@ -72,6 +72,10 @@ export function createSqliteEventStore(options: SqliteStoreOptions): SqliteEvent
   const selectReceipts = db.prepare<{ receipt_json: string }>('SELECT receipt_json FROM efk_receipts WHERE session_id = ? ORDER BY rowid ASC');
   const selectRequests = db.prepare<{ request_json: string }>('SELECT request_json FROM efk_requests WHERE session_id = ? ORDER BY request_ordinal ASC');
   const selectSessionIds = db.prepare<{ session_id: string }>('SELECT session_id FROM efk_sessions ORDER BY rowid ASC');
+  const selectMetadata = db.prepare<{ bytes: string }>('SELECT bytes FROM efk_session_metadata WHERE session_id = ? AND namespace = ?');
+  const writeMetadata = db.prepare(`INSERT INTO efk_session_metadata (session_id, namespace, bytes)
+    SELECT session_id, ?, ? FROM efk_sessions WHERE session_id = ?
+    ON CONFLICT (session_id, namespace) DO UPDATE SET bytes = excluded.bytes`);
 
   const handleOf = (session: SessionRecord): SessionHandle => ({
     sessionId: session.sessionId,
@@ -83,7 +87,8 @@ export function createSqliteEventStore(options: SqliteStoreOptions): SqliteEvent
     const row = getSessionRow.get(sessionId);
     if (row === undefined) return storeFail('EFK_SCHEMA_INVALID', `unknown session ${sessionId}`, [sessionId]);
     const cached = cache.get(sessionId);
-    if (cached !== undefined && cached.revision === row.revision && cached.epoch === row.epoch) {
+    if (cached !== undefined && cached.revision === row.revision && cached.epoch === row.epoch
+      && cached.lastSequence === row.last_sequence) {
       return storeOk(cached);
     }
     const exported: ExportedSession = {
@@ -97,28 +102,50 @@ export function createSqliteEventStore(options: SqliteStoreOptions): SqliteEvent
       receipts: selectReceipts.all(sessionId).map(r => JSON.parse(r.receipt_json) as Receipt),
       requests: selectRequests.all(sessionId).map(r => JSON.parse(r.request_json) as AppendRequest),
     };
-    const revived = reviveSession(exported, digest);
-    if (!revived.ok) return revived;
-    cache.set(sessionId, revived.value);
-    return revived;
+    return reviveSession(exported, digest);
   };
 
-  const runBatch = db.transaction((
-    sessionId: string,
+  const readTx = db.transaction(loadSession);
+  const readSession = (id: string): StoreResult<SessionRecord> => {
+    const loaded = readTx(id);
+    if (loaded.ok && !db.inTransaction) cache.set(id, loaded.value);
+    return loaded;
+  };
+
+  type Stage = (session: SessionRecord) => void;
+  function writeTransaction<Args extends unknown[], T>(write: (stage: Stage, ...args: Args) => StoreResult<T>) {
+    const run = db.transaction(write);
+    return (...args: Args): StoreResult<T> => {
+      let staged: SessionRecord | undefined;
+      try {
+        const outcome = run(session => { staged = session; }, ...args);
+        // Releasing a savepoint does not commit a transaction owned by the caller.
+        if (outcome.ok && staged !== undefined && !db.inTransaction) cache.set(staged.sessionId, staged);
+        return outcome;
+      } catch (error) {
+        if (error instanceof Error && 'code' in error && error.code === 'SQLITE_BUSY_SNAPSHOT') {
+          return storeFail('EFK_REVISION_CONFLICT', 'SQLite snapshot was superseded by a concurrent writer');
+        }
+        throw error;
+      }
+    };
+  }
+
+  function persistBatch(
+    stage: Stage,
+    base: SessionRecord,
     requestId: string,
     expectedRevision: number,
     epoch: number,
     drafts: readonly EventDraft[],
     effects: readonly Effect[],
     receipts: readonly Receipt[],
-  ): StoreResult<AppendOutcome> => {
-    const loaded = loadSession(sessionId);
-    if (!loaded.ok) return loaded;
-    const session = loaded.value;
+  ): StoreResult<AppendOutcome> {
+    const session: SessionRecord = { ...base, events: [...base.events], effects: new Map(base.effects),
+      receipts: new Map(base.receipts), idempotency: new Map(base.idempotency),
+      eventIds: new Set(base.eventIds), requestIndex: new Map(base.requestIndex) };
     const prevEventCount = session.events.length;
     const prevRequestCount = session.requestIndex.size;
-    const effectKeysBefore = new Set(session.effects.keys());
-    const receiptKeysBefore = new Set(session.receipts.keys());
 
     const outcome = commitBatch(digest, session, requestId, expectedRevision, epoch, drafts, effects, receipts);
     if (!outcome.ok || outcome.value.disposition === 'duplicate') return outcome;
@@ -129,10 +156,10 @@ export function createSqliteEventStore(options: SqliteStoreOptions): SqliteEvent
       insertEventRow.run(session.sessionId, ev.sequence, ev.eventId, ev.revision, ev.epoch, canonical(ev));
     }
     for (const [id, eff] of session.effects) {
-      if (!effectKeysBefore.has(id)) insertEffectRow.run(session.sessionId, eff.effectId, eff.idempotencyKey, canonical(eff));
+      if (!base.effects.has(id)) insertEffectRow.run(session.sessionId, eff.effectId, eff.idempotencyKey, canonical(eff));
     }
     for (const [id, rec] of session.receipts) {
-      if (!receiptKeysBefore.has(id)) insertReceiptRow.run(session.sessionId, rec.receiptId, canonical(rec));
+      if (!base.receipts.has(id)) insertReceiptRow.run(session.sessionId, rec.receiptId, canonical(rec));
     }
     const reqEntry = session.requestIndex.get(requestId)!;
     insertRequestRow.run(
@@ -143,10 +170,16 @@ export function createSqliteEventStore(options: SqliteStoreOptions): SqliteEvent
       canonical(reqEntry.outcome),
       canonical(reqEntry.request),
     );
+    stage(session);
     return outcome;
-  });
+  }
 
-  const applyReceiptTx = db.transaction((sessionId: string, input: ReceiptInput): StoreResult<ReceiptOutcome> => {
+  const append = writeTransaction((stage, req: AppendRequest) => {
+    const loaded = loadSession(req.sessionId);
+    if (!loaded.ok) return loaded;
+    return persistBatch(stage, loaded.value, req.requestId, req.expectedRevision, req.epoch, req.events, req.effects, req.receipts);
+  });
+  const applyReceiptTx = writeTransaction((stage, sessionId: string, input: ReceiptInput, reconcile: boolean): StoreResult<ReceiptOutcome> => {
     const loaded = loadSession(sessionId);
     if (!loaded.ok) return loaded;
     const session = loaded.value;
@@ -163,6 +196,9 @@ export function createSqliteEventStore(options: SqliteStoreOptions): SqliteEvent
       }
       return storeOk({ disposition: 'duplicate', revision: session.revision, effectId: receipt.effectId, receiptId: receipt.receiptId });
     }
+    if (reconcile && (receipt.status === 'unknown' || receipt.observability.length === 0)) {
+      return storeFail('EFK_EFFECT_UNKNOWN', `effect ${receipt.effectId} still has no actual observability; it stays unknown`, [receipt.effectId]);
+    }
     const entry = session.outboxState.entries.find(candidate => candidate.effectId === receipt.effectId);
     if (entry === undefined) return storeFail('EFK_SCHEMA_INVALID', `receipt references unknown effect ${receipt.effectId}`, [receipt.effectId]);
     if (entry.state !== 'dispatched' && entry.state !== 'unknown') {
@@ -178,12 +214,12 @@ export function createSqliteEventStore(options: SqliteStoreOptions): SqliteEvent
       payload: payloadOf({ binding: effect.binding, objectRef: input.objectRef, effectId: receipt.effectId, changedIds: [receipt.effectId] }),
       visibility: 'internal',
     };
-    const committed = runBatch(sessionId, `receipt:${receipt.receiptId}`, input.expectedRevision, input.epoch, [draft], [], [receipt]);
+    const committed = persistBatch(stage, session, `receipt:${receipt.receiptId}`, input.expectedRevision, input.epoch, [draft], [], [receipt]);
     if (!committed.ok) return committed;
     return storeOk({ disposition: stale ? 'archived' : 'applied', revision: committed.value.revision, effectId: receipt.effectId, receiptId: receipt.receiptId });
   });
 
-  const createTx = db.transaction((input: CreateSessionInput): StoreResult<SessionHandle> => {
+  const createTx = writeTransaction((stage, input: CreateSessionInput): StoreResult<SessionHandle> => {
     const decoded = decode('ProtocolVersion', input.protocol);
     if (!decoded.ok) return decoded;
     if (gateRuntimeVersion(decoded.value) === 'unsupported') {
@@ -200,11 +236,11 @@ export function createSqliteEventStore(options: SqliteStoreOptions): SqliteEvent
     }
     const session = newSessionRecord(input.sessionId, input.epoch, decoded.value);
     insertSessionRow.run(session.sessionId, session.initialEpoch, session.epoch, canonical(session.protocol), session.revision, session.lastSequence);
-    cache.set(session.sessionId, session);
+    stage(session);
     return storeOk(handleOf(session));
   });
 
-  const restoreTx = db.transaction((exported: ExportedSession): StoreResult<SessionHandle> => {
+  const restoreTx = writeTransaction((stage, exported: ExportedSession): StoreResult<SessionHandle> => {
     if (getSessionRow.get(exported.sessionId) !== undefined) {
       return storeFail('EFK_REVISION_CONFLICT', `session ${exported.sessionId} is already open`, [exported.sessionId]);
     }
@@ -219,15 +255,36 @@ export function createSqliteEventStore(options: SqliteStoreOptions): SqliteEvent
     for (const [reqId, entry] of session.requestIndex) {
       insertRequestRow.run(session.sessionId, ordinal++, reqId, entry.digest, canonical(entry.outcome), canonical(entry.request));
     }
-    cache.set(session.sessionId, session);
+    stage(session);
     return storeOk(handleOf(session));
   });
 
+  const dispatchEffect = writeTransaction((stage, sessionId: string, input: DispatchInput): StoreResult<AppendOutcome> => {
+    const loaded = loadSession(sessionId);
+    if (!loaded.ok) return loaded;
+    const s = loaded.value;
+    const entry = s.outboxState.entries.find(c => c.effectId === input.effectId);
+    if (entry === undefined) return storeFail('EFK_SCHEMA_INVALID', `unknown effect ${input.effectId}`, [input.effectId]);
+    if (entry.state !== 'intended') return storeFail('EFK_CLAIM_CONFLICT', `effect ${input.effectId} is ${entry.state}; only an intended effect is dispatchable`, [input.effectId]);
+    const effect = s.effects.get(input.effectId) as Effect;
+    if (effect.binding.epoch !== s.epoch) return storeFail('EFK_LEASE_STALE', `effect ${input.effectId} was intended at epoch ${effect.binding.epoch}, session is at ${s.epoch}`, [input.effectId]);
+    return persistBatch(stage, s, `dispatch:${input.claimId}`, input.expectedRevision, input.epoch, [{
+      protocol: s.protocol, eventId: input.claimId, sessionId: s.sessionId, epoch: input.epoch,
+      causedBy: input.claimId, type: 'effect.dispatched',
+      payload: payloadOf({ binding: effect.binding, effectId: input.effectId, changedIds: [input.effectId] }), visibility: 'internal',
+    }], [], []);
+  });
+
   return {
-    createSession: (input) => createTx(input),
-    append: (req) => runBatch(req.sessionId, req.requestId, req.expectedRevision, req.epoch, req.events, req.effects, req.receipts),
+    createSession: createTx,
+    append,
+    sessionMetadata: {
+      read: (id, namespace) => storeOk(selectMetadata.get(id, namespace)?.bytes ?? null),
+      write: (id, namespace, bytes) => writeMetadata.run(namespace, bytes, id).changes === 1
+        ? storeOk(undefined) : storeFail('EFK_HOST_SESSION_MISMATCH', 'metadata session does not exist', [id]),
+    },
     exportSession(sessionId: string): StoreResult<ExportedSession> {
-      const loaded = loadSession(sessionId);
+      const loaded = readSession(sessionId);
       if (!loaded.ok) return loaded;
       const s = loaded.value;
       return storeOk({
@@ -239,7 +296,7 @@ export function createSqliteEventStore(options: SqliteStoreOptions): SqliteEvent
       });
     },
     replay(sessionId: string): StoreResult<JournalProjection> {
-      const loaded = loadSession(sessionId);
+      const loaded = readSession(sessionId);
       if (!loaded.ok) return loaded;
       const s = loaded.value;
       const pendingEffectIds: string[] = [];
@@ -251,41 +308,19 @@ export function createSqliteEventStore(options: SqliteStoreOptions): SqliteEvent
       return storeOk({ ...s.replayState, pendingEffectIds, unknownEffectIds: reconcileIds(s.outboxState), staleEffectIds });
     },
     outbox(sessionId: string): StoreResult<OutboxProjection> {
-      const loaded = loadSession(sessionId);
+      const loaded = readSession(sessionId);
       return loaded.ok ? storeOk(loaded.value.outboxState) : loaded;
     },
     nextEffects(sessionId: string): StoreResult<readonly Effect[]> {
-      const loaded = loadSession(sessionId);
+      const loaded = readSession(sessionId);
       if (!loaded.ok) return loaded;
       const s = loaded.value;
       return storeOk(intendedIds(s.outboxState).map(id => s.effects.get(id) as Effect).filter(e => e.binding.epoch === s.epoch));
     },
-    dispatchEffect(sessionId: string, input: DispatchInput): StoreResult<AppendOutcome> {
-      const loaded = loadSession(sessionId);
-      if (!loaded.ok) return loaded;
-      const s = loaded.value;
-      const entry = s.outboxState.entries.find(c => c.effectId === input.effectId);
-      if (entry === undefined) return storeFail('EFK_SCHEMA_INVALID', `unknown effect ${input.effectId}`, [input.effectId]);
-      if (entry.state !== 'intended') return storeFail('EFK_CLAIM_CONFLICT', `effect ${input.effectId} is ${entry.state}; only an intended effect is dispatchable`, [input.effectId]);
-      const effect = s.effects.get(input.effectId) as Effect;
-      if (effect.binding.epoch !== s.epoch) return storeFail('EFK_LEASE_STALE', `effect ${input.effectId} was intended at epoch ${effect.binding.epoch}, session is at ${s.epoch}`, [input.effectId]);
-      return runBatch(sessionId, `dispatch:${input.claimId}`, input.expectedRevision, input.epoch, [{
-        protocol: s.protocol, eventId: input.claimId, sessionId: s.sessionId, epoch: input.epoch,
-        causedBy: input.claimId, type: 'effect.dispatched',
-        payload: payloadOf({ binding: effect.binding, effectId: input.effectId, changedIds: [input.effectId] }), visibility: 'internal',
-      }], [], []);
-    },
-    applyReceipt: (sessionId, input) => applyReceiptTx(sessionId, input),
-    reconcileEffect(sessionId: string, input: ReceiptInput): StoreResult<ReceiptOutcome> {
-      const loaded = loadSession(sessionId);
-      if (!loaded.ok) return loaded;
-      if (loaded.value.receipts.has(input.receipt.receiptId)) return applyReceiptTx(sessionId, input);
-      if (input.receipt.status === 'unknown' || input.receipt.observability.length === 0) {
-        return storeFail('EFK_EFFECT_UNKNOWN', `effect ${input.receipt.effectId} still has no actual observability; it stays unknown`, [input.receipt.effectId]);
-      }
-      return applyReceiptTx(sessionId, input);
-    },
-    restoreSession: (exported) => restoreTx(exported),
+    dispatchEffect,
+    applyReceipt: (sessionId, input) => applyReceiptTx(sessionId, input, false),
+    reconcileEffect: (sessionId, input) => applyReceiptTx(sessionId, input, true),
+    restoreSession: restoreTx,
     sessionIds: () => selectSessionIds.all().map(r => r.session_id),
     close: () => {
       if (ownDb && db.open) {

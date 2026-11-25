@@ -61,6 +61,7 @@ export interface MemoryEventStore extends EventStore {
 export function createMemoryEventStore(options: { readonly digest: DigestPort }): MemoryEventStore {
   const { digest } = options;
   const sessions = new Map<string, SessionRecord>();
+  const metadata = new Map<string, Map<string, string>>();
 
   const handleOf = (session: SessionRecord): SessionHandle => ({
     sessionId: session.sessionId,
@@ -166,6 +167,16 @@ export function createMemoryEventStore(options: { readonly digest: DigestPort })
   };
 
   return {
+    sessionMetadata: {
+      read: (id, namespace) => storeOk(metadata.get(id)?.get(namespace) ?? null),
+      write(id, namespace, bytes) {
+        if (!sessions.has(id)) return storeFail('EFK_HOST_SESSION_MISMATCH', 'metadata session does not exist', [id]);
+        const entries = metadata.get(id) ?? new Map<string, string>();
+        entries.set(namespace, bytes);
+        metadata.set(id, entries);
+        return storeOk(undefined);
+      },
+    },
     createSession(input: CreateSessionInput): StoreResult<SessionHandle> {
       const decoded = decodeProtocolVersion(input.protocol);
       if (!decoded.ok) return decoded;

@@ -5,7 +5,7 @@ import type { StoreResult } from '../../kernel/store/index.js';
 import { canonical } from '../../kernel/store/index.js';
 import { compatible, validateContext } from './compatibility.js';
 import { earliestExpiry, findRevision, sameRevision } from './identity.js';
-import type { AssetRef, AssetRevision, AssetState, CompatibilityPolicy, Qualification, QualificationContext, RegistrySnapshot } from './types.js';
+import type { AssetRef, AssetRevision, AssetState, CompatibilityPolicy, DecisionMode, Qualification, QualificationContext, RegistrySnapshot } from './types.js';
 
 export function globalState(snapshot: RegistrySnapshot, ref: AssetRef): AssetState {
   const events = snapshot.history.filter(e => sameRevision(e.asset, ref));
@@ -33,17 +33,23 @@ export function invalidation(snapshot: RegistrySnapshot, revision: AssetRevision
   }
   return [...new Set(reasons)].sort();
 }
-function query(snapshot: RegistrySnapshot, revision: AssetRevision, c: QualificationContext, policy?: CompatibilityPolicy): Qualification {
+const sameContext = (a: QualificationContext | null, b: QualificationContext) => a !== null
+  && canonical({ ...a, at: 0 }) === canonical({ ...b, at: 0 });
+
+function query(snapshot: RegistrySnapshot, revision: AssetRevision, c: QualificationContext, mode: DecisionMode,
+  policy?: CompatibilityPolicy): Qualification {
   const ref = revision.candidate.asset;
   const state = globalState(snapshot, ref);
   const reasons = invalidation(snapshot, revision, c.at);
   if (!compatible(revision, c, policy)) reasons.push('EFK_ASSET_SCOPE_DENIED');
-  const deps = revision.candidate.dependencies.map(dep => query(snapshot, findRevision(snapshot, dep)!, c, policy));
+  const deps = revision.candidate.dependencies.map(dep => query(snapshot, findRevision(snapshot, dep)!, c, mode, policy));
   for (const dep of deps) reasons.push(...dep.reasons);
-  const eligible = (state === 'promoted' || state === 'active') && reasons.length === 0 && deps.every(d => d.eligible);
+  const applicable = (e: RegistrySnapshot['history'][number]) => e.at <= c.at && (e.expiresAt === null || c.at < e.expiresAt)
+    && (e.decisionMode !== 'trial' || (mode === 'trial' && e.trialExpiresAt !== undefined && c.at < e.trialExpiresAt && sameContext(e.context, c)));
+  const promoted = snapshot.history.some(e => sameRevision(e.asset, ref) && e.state === 'promoted' && applicable(e));
+  const eligible = promoted && reasons.length === 0 && deps.every(d => d.eligible);
   const active = eligible && deps.every(d => d.usable) && snapshot.history.some(e =>
-    sameRevision(e.asset, ref) && e.state === 'active' && e.at <= c.at && (e.expiresAt === null || c.at < e.expiresAt) &&
-    canonical({ ...e.context, at: 0 }) === canonical({ ...c, at: 0 }));
+    sameRevision(e.asset, ref) && e.state === 'active' && e.decisionMode !== undefined && applicable(e) && sameContext(e.context, c));
   const unknown = state === 'staged' || state === 'validated' || deps.some(d => d.validity === 'unknown');
   if (unknown) reasons.push('EFK_ASSET_QUALIFICATION_INVALID');
   return { assetId: ref.assetId, revision: ref.revision, digest: ref.digest,
@@ -53,11 +59,11 @@ function query(snapshot: RegistrySnapshot, revision: AssetRevision, c: Qualifica
 }
 /** No clock/store callbacks, mutation, latest lookup or private evidence references in this read view. */
 export function qualification(
-  snapshot: RegistrySnapshot, ref: AssetRef, context: QualificationContext, policy?: CompatibilityPolicy,
+  snapshot: RegistrySnapshot, ref: AssetRef, context: QualificationContext, policy?: CompatibilityPolicy, mode: DecisionMode = 'confirmatory',
 ): StoreResult<Qualification> {
   const decoded = decode('AssetRef', ref); if (!decoded.ok) return decoded;
   const checked = validateContext(context); if (!checked.ok) return checked;
   const revision = findRevision(snapshot, ref);
   if (revision === undefined) return storeFail('EFK_ASSET_QUALIFICATION_INVALID', 'asset revision is not registered');
-  return storeOk(query(snapshot, revision, context, policy));
+  return storeOk(query(snapshot, revision, context, mode, policy));
 }

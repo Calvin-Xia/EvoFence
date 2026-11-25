@@ -95,7 +95,7 @@ export function retrieveContext(input: RetrievalInput, ports: RetrievalPorts): S
     return result;
   } } };
   // A proposed injection cannot use the baseline as a side channel around qualification.
-  if (input.registry.revisions.some(r => rawCandidates.some(ref => sameRevision(r.candidate.asset, ref)) &&
+  if (input.registry.revisions.some(r =>
       r.candidate.contentRefs.some(ref => input.baseInputs.plan.inputRefs.some(base => base.id === ref.id)))) {
     return storeFail('EFK_GRAPH_INPUT_STALE', 'base execution must exclude retrieval content');
   }
@@ -120,15 +120,12 @@ export function retrieveContext(input: RetrievalInput, ports: RetrievalPorts): S
     if (seen.has(key)) return storeFail('EFK_SCHEMA_INVALID', 'retrieval candidate revisions must be unique');
     seen.add(key);
     qualificationQueries++;
-    const q = qualification(input.registry, ref, c);
+    const q = qualification(input.registry, ref, c, undefined, input.mode);
     const record: RetrievalAttribution = { asset: identity(ref), qualification: q.ok ? q.value : null,
       retrieved: false, disposition: 'ignored', reasons: [], contentTokens: null, entryIds: [], feedbackReason: null };
-    if (!q.ok || !q.value.eligible) {
-      attribution.push({ ...record, reasons: q.ok ? q.value.reasons : [q.error.code] });
-      continue;
-    }
-    if (input.requireActive && !q.value.usable) {
-      attribution.push({ ...record, reasons: ['EFK_ASSET_QUALIFICATION_INVALID'] });
+    if (!q.ok || !q.value.eligible || !q.value.usable) {
+      attribution.push({ ...record, reasons: !q.ok ? [q.error.code] : q.value.reasons.length === 0
+        ? ['EFK_ASSET_QUALIFICATION_INVALID'] : q.value.reasons });
       continue;
     }
     const revision = input.registry.revisions.find(r => sameRevision(r.candidate.asset, ref))!;
@@ -150,7 +147,7 @@ export function retrieveContext(input: RetrievalInput, ports: RetrievalPorts): S
   let context = baseline.value;
   let selected: ContextArtifact[] = [];
   const assets: RetrievalAttribution['asset'][] = [];
-  const autoHydrate = input.autoHydrate === true || input.materials === undefined;
+  const autoHydrate = input.autoHydrate === true;
   for (const item of pool) {
     let reason: IgnoreReason | null = null;
     if (assets.length >= b.maxAssets) reason = 'asset-count-budget';

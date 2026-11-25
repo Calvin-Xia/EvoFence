@@ -7,6 +7,54 @@ Whatever comes next needs its own authorization before it ships: the guards that
 deliberate act rather than a side effect of merging are still inside `npm test`, and `npm test` still
 runs before any publish.
 
+### DeepSeek Harness bundle
+
+- `integrations/deepseek-harness` now matches the 0.2.2-rc.5 host it declares. The package exports a
+  locale and icon so Plugin Manager renders its title, description and artwork instead of falling
+  back to the package name; the invented `dsh.manifestVersion` field and the stale `0.2.0-rc.2` SDK
+  peer pins are gone. The six control tools stay visible only to a session the binding owns: an
+  ungoverned session restricts all six, a governed one restricts the admin four. Visibility uses the
+  host's `tools.restrict` rather than a conditional registration, because the host also refuses a
+  conditional registration on the direct native dispatch path outside a model step.
+  `evidence/VERSION-MATRIX.md` records that the checked-in native evidence still pins `0.2.0-rc.2`,
+  that no paid live request has been recorded, and that the 21-case session suite passes against the
+  installed `0.2.2-rc.5` desktop host.
+- **Breaking:** the Cordis plugin now declares `evofenceRuntime` as a required injection. A profile
+  without a provider no longer gets an idle binding, six registered tools and per-session
+  restrictions: the bundle row applies nothing until a provider publishes the service, and Cordis
+  activates the plugin at that point. A direct `apply(ctx)` without the service throws instead of
+  silently governing nothing.
+- **Removed:** the entire `0.2.0-rc.2` Team delegation adapter — six source files (810 lines), its two
+  native suites (384 lines), the rc.2 composition exemption, the legacy single-execution tool branch,
+  the probe's rc.2 pinning and the skip-baseline entries that pinned them. The supported surface is
+  the rc.5 session binding only; DSH rc.5 routes those Team operations through its Subagent service,
+  which this bundle does not govern (now stated in the README).
+- The skip gate baseline was regenerated after the delegation suites were deleted; every remaining
+  native skip is still pinned, and the required-injection behavior was checked with real Cordis
+  (0 tools before a provider, 6 after, 0 after dispose).
+- A failed resume no longer leaves a half-bound session: `attach` rolls the session table entry back
+  and records the attach error, so `status` cannot report a session the caller was told failed. The
+  write-only, unbounded `observations` buffer and the dead `maxPreSteps` /
+  `allowMultiStepToolLoop` composition options are gone; `tools.guard` is now a required member of
+  the structural host context, and the unused `tools.restrict` / `sessionProjections.stateOf`
+  members were removed from that contract. The admin tool list is derived from the registered list,
+  and a guard test pins the README tool table to it. The entry now checks that the checkout's `dist`
+  exists before preferring it over the declared dependency.
+- A transient attach failure no longer leaves a session permanently without tools: the binding
+  records the failure, logs it, and retries the same open/create intent when that agent next goes
+  idle (at most three times). Sessions the composition declines outright are never retried, and a
+  successful retry replaces the deny-all shield with the admin-only restriction. The registry
+  identity check is now one helper shared by attach, status, dispatch and the control-tool caller.
+- A queued continuation now reports how it settled: after the queued round finishes, the binding emits
+  a `continue/settled` observation (`isError` is true when that round failed), while the tool still
+  answers "queued" immediately. `status()` now derives its health from the single `healthy()` check,
+  and the README describes the admin tools as withheld from that agent's view (another host scope is
+  required to call them) instead of claiming the host keeps the capability in the same scope.
+- A rejected `sessionProjections.register` no longer disappears: the binding keeps running without
+  the `evofenceNative` view, logs one warning, and reports the failure once as a
+  `projection/register-failed` observation on the next attached session. The projection registration
+  and that one-shot report now live in `src/hosts/dsh/projection.ts`.
+
 ## 0.5.1 — 2026-10-10
 
 **Contains one breaking API removal, published on the 0.5.x line by an explicit user decision.**

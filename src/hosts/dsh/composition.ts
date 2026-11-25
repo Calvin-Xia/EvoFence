@@ -1,4 +1,4 @@
-/** Default in-memory DSH composition (zero SQLite / external SDK dependency) and loop bounds. */
+/** Default in-memory DSH composition (zero SQLite / external SDK dependency). */
 import { createHash, randomUUID } from 'node:crypto';
 import { fail } from '../../protocol/index.js';
 import { err, ok, type ArtifactRef, type Effect, type HostResult } from '../../runtime/host-port/index.js';
@@ -8,9 +8,12 @@ import type {
   DshComposition, DshObservation, NativeAgent, NativeExecution, NativeHelpers,
   NativeToolDefinition, ProjectionState,
 } from './types.js';
+import { DSH_HOST_VERSION } from './version.js';
 
-const DEFAULT_MULTI_STEP_LIMIT = 8;
-
+/**
+ * Overrides for the in-memory base composition. A provider should construct its own `DshComposition`
+ * (or deliberately extend this base); nothing here is an activation fallback any more.
+ */
 export interface DefaultDshCompositionOptions {
   readonly version?: string;
   readonly helpers?: Partial<NativeHelpers>;
@@ -19,25 +22,6 @@ export interface DefaultDshCompositionOptions {
   readonly usageSource?: 'synthetic' | 'host-normalized';
   readonly allowTool?: (effect: Effect, exec: NativeExecution) => Promise<HostResult<void>>;
   readonly onObservation?: (observation: DshObservation) => void;
-  readonly maxPreSteps?: number;
-  readonly allowMultiStepToolLoop?: boolean;
-}
-
-/** Resolve the bounded pre-step ceiling for one admitted host.agent invocation. */
-export function resolveMaxPreSteps(composition: Pick<DshComposition, 'maxPreSteps' | 'allowMultiStepToolLoop'>): number {
-  if (composition.allowMultiStepToolLoop === false) {
-    if (composition.maxPreSteps !== undefined && (!Number.isSafeInteger(composition.maxPreSteps) || composition.maxPreSteps < 1)) {
-      throw new Error('DSH composition maxPreSteps must be a positive safe integer');
-    }
-    return 1;
-  }
-  if (composition.maxPreSteps !== undefined) {
-    if (!Number.isSafeInteger(composition.maxPreSteps) || composition.maxPreSteps < 1) {
-      throw new Error('DSH composition maxPreSteps must be a positive safe integer');
-    }
-    return composition.maxPreSteps;
-  }
-  return composition.allowMultiStepToolLoop === true ? DEFAULT_MULTI_STEP_LIMIT : 1;
 }
 
 function toJsonParameters(raw: Readonly<Record<string, unknown>>): Record<string, unknown> {
@@ -188,7 +172,7 @@ export function createDefaultDshComposition(options: DefaultDshCompositionOption
     projectionSchema: options.helpers?.projectionSchema ?? defaultProjectionSchema(),
   };
   return {
-    version: options.version ?? '0.2.0-rc.2',
+    version: options.version ?? DSH_HOST_VERSION,
     helpers,
     ports: {
       store,
@@ -207,7 +191,5 @@ export function createDefaultDshComposition(options: DefaultDshCompositionOption
     usageSource: options.usageSource ?? 'host-normalized',
     allowTool: options.allowTool ?? (async () => ok(undefined)),
     onObservation: options.onObservation ?? (() => {}),
-    ...(options.maxPreSteps !== undefined ? { maxPreSteps: options.maxPreSteps } : {}),
-    ...(options.allowMultiStepToolLoop !== undefined ? { allowMultiStepToolLoop: options.allowMultiStepToolLoop } : {}),
   };
 }

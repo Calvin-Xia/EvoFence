@@ -167,3 +167,17 @@ test('cp2 service construction and same complete recovery do no external operati
   assert.deepEqual(unwrap(await f.revocation.recover(record.requestId)), record);
   assert.equal(unwrap(f.ports.journal.exportSession(f.ports.sessionId)).revision, revision);
 });
+
+test('a committed invalidation listener can await recovery without blocking the revocation queue', { timeout: 5000 }, async () => {
+  const f = await revocationFixture();
+  await f.activate(await f.promote(1));
+  await f.activate(await f.promote(2));
+  const input = f.request();
+  let recovered;
+  f.revocation.onSessionInvalidated(() => { throw new Error('fixture listener failed'); });
+  f.revocation.onSessionInvalidated(async () => { recovered = unwrap(await f.revocation.recover(input.requestId)); });
+  const monitored = unwrap(await f.revocation.monitor(input));
+  assert.equal(monitored.invalidatedSessions.length, 1);
+  assert.equal(recovered.status, 'complete');
+  assert.equal(f.pointer().active.revision, 1);
+});

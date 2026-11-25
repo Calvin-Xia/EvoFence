@@ -122,6 +122,7 @@ export type LedgerVerification = LedgerChainValid | LedgerChainInvalid;
  */
 export interface LedgerSnapshot {
   integrity: LedgerVerification;
+  projectionIntegrity?: LedgerVerification;
   events: LedgerEvent[];
   generations: GenerationRecord[];
 }

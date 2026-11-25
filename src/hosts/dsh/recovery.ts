@@ -1,74 +1,73 @@
 /** Session recovery state persistence & reconstruction across native resume. */
-import { canonical, type EventStore } from '../../kernel/store/index.js';
-import type { Receipt, Usage } from '../../runtime/host-port/index.js';
+import { decode, fail } from '../../protocol/index.js';
+import { canonical } from '../../kernel/store/index.js';
+import { err, ok, type HostResult, type Receipt, type Usage } from '../../runtime/host-port/index.js';
 import type { RuntimeState } from '../../runtime/session/index.js';
 import { identity, invocationUsage } from './mapping.js';
-import type { BoardLink, DshComposition, DshSession, NativeContext, NativeTask } from './types.js';
+import type { BoardLink, DshComposition, DshSession } from './types.js';
 
 export interface RecoverySnapshot {
   readonly receipts: Readonly<Record<string, Receipt>>;
   readonly usages: Readonly<Record<string, readonly Usage[]>>;
-  readonly dispatched: Readonly<Record<string, string>>;
   readonly boardLinks: Readonly<Record<string, BoardLink>>;
 }
 
-const storeRecovery = new WeakMap<EventStore, Map<string, RecoverySnapshot>>();
+const NAMESPACE = 'evofence-dsh-recovery-v1';
 
-function cloneSnapshot(session: DshSession): RecoverySnapshot {
-  return structuredClone({
+function recoveryError(session: DshSession) {
+  return fail('EFK_EFFECT_UNKNOWN', 'DSH recovery data is unavailable or does not match the journal', [session.request.sessionId]);
+}
+
+export function saveRecoverySnapshot(composition: DshComposition, session: DshSession): HostResult<void> {
+  const metadata = composition.ports.store.sessionMetadata;
+  if (metadata === undefined) return ok(undefined);
+  const snapshot: RecoverySnapshot = {
     receipts: Object.fromEntries(session.receipts),
     usages: Object.fromEntries(session.usages),
-    dispatched: Object.fromEntries(session.dispatched),
     boardLinks: Object.fromEntries(session.boardLinks),
-  });
+  };
+  try { return metadata.write(session.request.sessionId, NAMESPACE, canonical(snapshot)); }
+  catch { return err(recoveryError(session)); }
 }
 
-function readProjectionRecovery(ctx: NativeContext, session: DshSession): RecoverySnapshot | undefined {
-  const cell = ctx.sessionProjections.stateOf?.(session.agent.session, 'evofenceNative');
-  const raw = cell?.recovery;
-  if (raw === null || raw === undefined || typeof raw !== 'object') return undefined;
-  return raw as RecoverySnapshot;
-}
-
-/** Persist the session's host maps onto both the store-scoped recovery map and evofenceNative projection. */
-export function saveRecoverySnapshot(ctx: NativeContext, composition: DshComposition, session: DshSession): void {
-  const snapshot = cloneSnapshot(session);
-  let bySession = storeRecovery.get(composition.ports.store);
-  if (bySession === undefined) {
-    bySession = new Map();
-    storeRecovery.set(composition.ports.store, bySession);
-  }
-  bySession.set(session.agent.id, snapshot);
-  const cell = ctx.sessionProjections.stateOf?.(session.agent.session, 'evofenceNative');
-  if (cell !== undefined) cell.recovery = structuredClone(snapshot);
-}
-
-function mergeSnapshot(session: DshSession, snapshot: RecoverySnapshot | undefined): void {
-  if (snapshot === undefined) return;
-  for (const [k, v] of Object.entries(snapshot.dispatched ?? {})) {
-    if (!session.dispatched.has(k)) session.dispatched.set(k, v);
-  }
-  for (const [k, v] of Object.entries(snapshot.receipts ?? {})) {
-    const existing = session.receipts.get(k);
-    if (existing === undefined || (existing.status === 'unknown' && v.status !== 'unknown')) {
-      session.receipts.set(k, structuredClone(v));
+function mergeSnapshot(composition: DshComposition, session: DshSession, state: RuntimeState): HostResult<void> {
+  try {
+    const read = composition.ports.store.sessionMetadata?.read(session.request.sessionId, NAMESPACE);
+    if (read === undefined) return ok(undefined);
+    if (!read.ok) return read;
+    if (read.value === null) return ok(undefined);
+    const snapshot = JSON.parse(read.value) as RecoverySnapshot;
+    const dispatched = new Set(state.outbox.entries.filter(entry => entry.state !== 'intended').map(entry => entry.effectId));
+    for (const [effectId, raw] of Object.entries(snapshot.receipts)) {
+      if (!dispatched.has(effectId)) continue;
+      const effect = state.effects[effectId];
+      const decoded = decode('Receipt', raw);
+      if (!decoded.ok || raw.effectId !== effectId || canonical(raw.binding) !== canonical(effect.binding)
+        || canonical(raw.protocol) !== canonical(effect.protocol)
+        || (raw.status !== 'unknown' && raw.observability.length === 0)) return err(recoveryError(session));
+      const existing = session.receipts.get(effectId);
+      if (existing === undefined || (existing.status === 'unknown' && raw.status !== 'unknown')) session.receipts.set(effectId, raw);
     }
-  }
-  for (const [k, v] of Object.entries(snapshot.usages ?? {})) {
-    if (!session.usages.has(k)) session.usages.set(k, structuredClone(v));
-  }
-  for (const [k, v] of Object.entries(snapshot.boardLinks ?? {})) {
-    if (!session.boardLinks.has(k)) session.boardLinks.set(k, structuredClone(v));
-  }
+    for (const [effectId, rows] of Object.entries(snapshot.usages)) {
+      if (!dispatched.has(effectId) || !session.receipts.has(effectId)) continue;
+      if (!Array.isArray(rows) || rows.some(row => !decode('Usage', row).ok)) return err(recoveryError(session));
+      session.usages.set(effectId, rows);
+    }
+    for (const [taskId, link] of Object.entries(snapshot.boardLinks)) {
+      if (link.taskId !== taskId || ![taskId, link.ownerSessionId, link.nodeId, link.attemptId, link.ownerClaimId]
+        .every(id => decode('Id', id).ok)) return err(recoveryError(session));
+      session.boardLinks.set(taskId, link);
+    }
+    return ok(undefined);
+  } catch { return err(recoveryError(session)); }
 }
 
-/** Reconstruct receipts, usages, dispatched keys and boardLinks from kernel state, snapshotEvents and projection recovery. */
+/** Rebuild from the journal and transcript, then use host-private recovery for non-journalled data. */
 export function restoreSessionState(
-  ctx: NativeContext,
   composition: DshComposition,
   session: DshSession,
   openedState: RuntimeState,
-): void {
+): HostResult<void> {
   for (const entry of openedState.outbox.entries) {
     if (entry.state === 'intended') continue;
     const effect = openedState.effects[entry.effectId];
@@ -85,8 +84,8 @@ export function restoreSessionState(
     if (!session.receipts.has(r.effectId)) session.receipts.set(r.effectId, r);
   }
 
-  mergeSnapshot(session, readProjectionRecovery(ctx, session));
-  mergeSnapshot(session, storeRecovery.get(composition.ports.store)?.get(session.agent.id));
+  const recovered = mergeSnapshot(composition, session, openedState);
+  if (!recovered.ok) return recovered;
 
   const events = session.agent.session.snapshotEvents();
   for (const [effectId, r] of session.receipts) {
@@ -105,27 +104,5 @@ export function restoreSessionState(
     if (r.usage.length > 0) session.usages.set(effectId, r.usage);
   }
 
-  const tasks = new Map<string, NativeTask>();
-  for (const event of events) {
-    if (event.type === 'team/task' && event.data.task !== undefined) tasks.set(event.data.task.id, event.data.task);
-  }
-  for (const task of tasks.values()) {
-    if (task.status === 'deleted' || task.ownerId === undefined || session.boardLinks.has(task.id)) continue;
-    const desc = (task as NativeTask & { description?: string }).description;
-    if (typeof desc === 'string' && desc.startsWith('projection-only:')) {
-      const claimId = desc.slice('projection-only:'.length);
-      const claim = openedState.scheduler.claims.find(c => c.claimId === claimId);
-      if (claim !== undefined) {
-        session.boardLinks.set(task.id, {
-          taskId: task.id,
-          ownerSessionId: task.ownerId,
-          nodeId: claim.binding.nodeId,
-          attemptId: claim.binding.attemptId,
-          ownerClaimId: claim.claimId,
-        });
-      }
-    }
-  }
-
-  saveRecoverySnapshot(ctx, composition, session);
+  return ok(undefined);
 }

@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import path from 'node:path';
@@ -16,17 +16,39 @@ function readPackageMetadata(packageRoot) {
 
 function isWithinDirectory(parentDir, childPath) {
   const relative = path.relative(path.resolve(parentDir), path.resolve(childPath));
-  return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
+  return relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
 }
 
-function packageCli(packageRoot) {
-  const metadata = readPackageMetadata(packageRoot);
+function realFileWithin(root, candidate) {
+  try {
+    const actual = realpathSync.native(candidate);
+    return isWithinDirectory(root, actual) && statSync(actual).isFile() ? actual : null;
+  } catch {
+    return null;
+  }
+}
+
+function canonicalPackageRoot(packageRoot, boundary) {
+  try {
+    const actualRoot = realpathSync.native(packageRoot);
+    return isWithinDirectory(realpathSync.native(boundary), actualRoot)
+      && realFileWithin(actualRoot, path.join(actualRoot, 'package.json')) ? actualRoot : null;
+  } catch {
+    return null;
+  }
+}
+
+function packageCli(packageRoot, boundary) {
+  const actualRoot = canonicalPackageRoot(packageRoot, boundary);
+  const metadata = actualRoot === null ? null : readPackageMetadata(actualRoot);
   if (!metadata) return null;
   const binTarget = typeof metadata.bin === 'string' ? metadata.bin : metadata.bin?.evofence;
-  const candidates = [binTarget, 'dist/cli.js'].filter((value) => typeof value === 'string' && value.length > 0);
+  const candidates = [binTarget, 'dist/cli.js'].filter(value => typeof value === 'string' && value.length > 0);
   for (const relative of candidates) {
-    const cli = path.resolve(packageRoot, relative);
-    if (isWithinDirectory(packageRoot, cli) && existsSync(cli)) return cli;
+    const target = path.resolve(actualRoot, relative);
+    if (!isWithinDirectory(actualRoot, target)) continue;
+    const cli = realFileWithin(actualRoot, target);
+    if (cli !== null) return cli;
   }
   return null;
 }
@@ -38,51 +60,31 @@ function isEvoFenceCheckoutDir(dir) {
 }
 
 function resolveFromNodePackage(baseDir) {
-  if (!existsSync(baseDir)) return null;
-  const requireFromBase = createRequire(path.join(baseDir, '__opencode_evofence_probe__.cjs'));
-  for (const specifier of ['evofence/bin', 'evofence']) {
-    try {
-      const resolved = requireFromBase.resolve(specifier);
-      if (!isWithinDirectory(baseDir, resolved)) continue;
-      let current = path.dirname(resolved);
-      while (isWithinDirectory(baseDir, current)) {
-        const metadata = readPackageMetadata(current);
-        if (metadata) {
-          if (specifier === 'evofence/bin' && existsSync(resolved)) return resolved;
-          const cli = packageCli(current);
-          if (cli) return cli;
-          break;
-        }
-        const parent = path.dirname(current);
-        if (parent === current) break;
-        current = parent;
-      }
-    } catch {
-      // Try next export/entry point.
-    }
+  const packageRoot = canonicalPackageRoot(path.join(baseDir, 'node_modules', 'evofence'), baseDir);
+  if (packageRoot === null || !readPackageMetadata(packageRoot)) return null;
+  try {
+    const requireFromBase = createRequire(path.join(baseDir, '__opencode_evofence_probe__.cjs'));
+    return realFileWithin(packageRoot, requireFromBase.resolve('evofence/bin'));
+  } catch {
+    return null;
   }
-  return null;
 }
 
 function resolvePluginLocalCli() {
   const pluginParent = path.resolve(import.meta.dirname, '..');
   const checkoutRoot = path.resolve(import.meta.dirname, '../../..');
   if (isEvoFenceCheckoutDir(checkoutRoot)) {
-    const checkoutCli = path.join(checkoutRoot, 'dist', 'cli.js');
-    if (existsSync(checkoutCli)) return checkoutCli;
-    const checkoutPkgCli = packageCli(path.join(checkoutRoot, 'node_modules', 'evofence'));
+    const checkoutCli = realFileWithin(realpathSync.native(checkoutRoot), path.join(checkoutRoot, 'dist', 'cli.js'));
+    if (checkoutCli) return checkoutCli;
+    const checkoutPkgCli = packageCli(path.join(checkoutRoot, 'node_modules', 'evofence'), checkoutRoot);
     if (checkoutPkgCli) return checkoutPkgCli;
   }
 
   const targetRoot = path.basename(pluginParent) === '.opencode'
     ? path.resolve(pluginParent, '..')
     : pluginParent;
-  const localRoots = [
-    path.join(pluginParent, 'node_modules', 'evofence'),
-    ...(targetRoot !== pluginParent ? [path.join(targetRoot, 'node_modules', 'evofence')] : []),
-  ];
-  for (const root of localRoots) {
-    const cli = packageCli(root);
+  for (const root of new Set([pluginParent, targetRoot])) {
+    const cli = packageCli(path.join(root, 'node_modules', 'evofence'), root);
     if (cli) return cli;
   }
 
@@ -114,8 +116,8 @@ function resolveCliInvocation() {
   if (commandPath?.toLowerCase().endsWith('.cmd')) {
     const directory = path.dirname(commandPath);
     const cliPath = [
-      packageCli(path.resolve(directory, 'node_modules', 'evofence')),
-      packageCli(path.resolve(directory, '..', 'evofence')),
+      packageCli(path.resolve(directory, 'node_modules', 'evofence'), directory),
+      packageCli(path.resolve(directory, '..', 'evofence'), path.dirname(directory)),
     ].find(Boolean);
     if (cliPath) return { command: process.execPath, prefix: [cliPath] };
   }
