@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rm, writeFile, chmod } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { initializeRepository } from '../dist/lib/init.js';
@@ -82,7 +82,15 @@ function budgetedContext(result, observedCostMicros = 0) {
 
 test('Pi max_usd passes preflight while Codex and OpenCode remain rejected', async () => {
   const { parent, root } = await fixture();
+  // The preflight only resolves the adapter command; provide a deterministic shim so the test does
+  // not depend on a real `pi` installation in the runner's PATH.
+  const shim = await mkdtemp(path.join(os.tmpdir(), 'evofence-pi-shim-'));
+  const previousPath = process.env.PATH;
   try {
+    const shimFile = path.join(shim, process.platform === 'win32' ? 'pi.cmd' : 'pi');
+    await writeFile(shimFile, process.platform === 'win32' ? '@echo off\r\n' : '#!/bin/sh\nexit 0\n');
+    if (process.platform !== 'win32') await chmod(shimFile, 0o755);
+    process.env.PATH = `${shim}${path.delimiter}${previousPath ?? ''}`;
     if (await canTerminateProcessTree()) {
       const context = await prepareRun({ cwd: root, goal: 'fixture', adapter: 'pi', allowUnisolatedAgent: true });
       try {
@@ -107,6 +115,9 @@ test('Pi max_usd passes preflight while Codex and OpenCode remain rejected', asy
       return true;
     });
   } finally {
+    if (previousPath === undefined) delete process.env.PATH;
+    else process.env.PATH = previousPath;
+    await rm(shim, { recursive: true, force: true });
     await rm(parent, { recursive: true, force: true });
   }
 });
