@@ -32,11 +32,25 @@ export interface NativeSession {
   readonly id: string;
   snapshotEvents(): readonly NativeEvent[];
 }
+export interface NativeInboxItem {
+  readonly id: string;
+  readonly source?: { readonly kind?: string; readonly messageId?: string };
+}
 export interface NativeAgent {
   readonly id: string;
   readonly session: NativeSession;
   readonly status: 'idle' | 'running';
   readonly options: { readonly maxTokens?: number; readonly provider?: string; readonly model?: string };
+  readonly inbox?: {
+    readonly nextTurn: readonly NativeInboxItem[];
+    readonly nextStep: readonly NativeInboxItem[];
+    remove?(messageId: string): boolean;
+  };
+  readonly ctx?: {
+    readonly tools?: {
+      restrict?(filter: { readonly allow?: readonly string[]; readonly deny?: readonly string[] }): () => void;
+    };
+  };
   followup(message: unknown): void;
   whenIdle(): Promise<void>;
   cancel(cause: { kind: 'user' }, options: { keepInbox: true }): void;
@@ -48,15 +62,19 @@ export interface NativeExecution {
   readonly agent?: NativeAgent;
   readonly signal: AbortSignal;
 }
-export interface NativeToolResult { readonly isError: boolean }
+export interface NativeToolResult {
+  readonly isError: boolean;
+  readonly error?: { readonly message?: string; readonly info?: { readonly code?: string } };
+}
 export type PreTool = { kind: 'deny'; reason: string } | { kind: 'allow' } | { kind: 'cancel' } | { kind: 'ask'; reason: string };
 export type PreStep = { kind: 'reject' } | { kind: 'enter'; messages: unknown[]; startsRequestSeries?: true };
 export interface NativeEvents {
   'agent/created': (payload: { agent: NativeAgent; source: string }) => Promise<void>;
   'agent/disposed': (payload: { agent: NativeAgent }) => void;
   'agent/status': (payload: { agent: NativeAgent; status: string }) => void;
-  'agent/pre-step': (payload: { agent: NativeAgent; messages: unknown[]; turn: number; step: number }, next: () => Promise<PreStep>) => Promise<PreStep>;
+  'agent/pre-step': (payload: { agent: NativeAgent; messages: unknown[]; turn: number; step: number; signal?: AbortSignal }, next: () => Promise<PreStep>) => Promise<PreStep>;
   'tools/pre-execute': (exec: NativeExecution, next: () => Promise<PreTool>) => Promise<PreTool>;
+  'tools/execute': (exec: NativeExecution, next: () => Promise<NativeToolResult>) => Promise<NativeToolResult>;
   'tools/result': (exec: NativeExecution, result: NativeToolResult) => void;
   'session/event': (session: NativeSession, event: NativeEvent) => void;
   'dispose': () => void;
@@ -73,14 +91,20 @@ export interface NativeContext {
   on<K extends keyof NativeEvents>(event: K, callback: NativeEvents[K]): () => void;
   effect(execute: () => () => void, label: string): () => unknown;
   readonly agents: { get(id: string): NativeAgent | undefined; list(): NativeAgent[] };
-  readonly tools: { register(definition: unknown): () => void; execute(exec: NativeExecution): Promise<NativeToolResult> };
+  readonly tools: {
+    register(definition: unknown): () => void;
+    execute(exec: NativeExecution): Promise<NativeToolResult>;
+    guard?(guard: (exec: Readonly<NativeExecution>) => string | undefined): () => void;
+    restrict?(filter: { readonly allow?: readonly string[]; readonly deny?: readonly string[] }): () => void;
+  };
   readonly sessionProjections: {
     register(definition: {
       key: string; stateVersion: number; stateSchema: unknown;
-      init(header: { id: string }): ProjectionState;
-      apply(state: ProjectionState, event: NativeEvent): ProjectionState;
-      wire: { viewSchema: unknown; view(state: ProjectionState): ProjectionState };
+      init(header: { id: string }): ProjectionState & Record<string, unknown>;
+      apply(state: ProjectionState & Record<string, unknown>, event: NativeEvent): ProjectionState & Record<string, unknown>;
+      wire: { viewSchema: unknown; view(state: ProjectionState & Record<string, unknown>): ProjectionState };
     }): () => void;
+    stateOf?(session: NativeSession, key: string): (ProjectionState & Record<string, unknown>) | undefined;
   };
 }
 export interface NativeHelpers {
@@ -105,15 +129,23 @@ export interface DshComposition {
   /** A real host permission input, in addition to the host's existing waterfall policies. */
   allowTool(effect: Effect, exec: NativeExecution): Promise<HostResult<void>>;
   onObservation(observation: DshObservation): void;
+  /** Maximum pre-steps per admitted host.agent invocation; defaults to 1 (single-step guard). */
+  readonly maxPreSteps?: number;
+  /** Explicitly opt into bounded multi-step tool loops when maxPreSteps is unset. */
+  readonly allowMultiStepToolLoop?: boolean;
 }
 export interface BoardLink extends BoardOwner { readonly taskId: string; readonly ownerSessionId: string }
 export interface RunningEffect {
   readonly effect: Effect;
   readonly fromSeq: number;
+  readonly controller: AbortController;
   preSteps: number;
   readonly toolGates: Set<string>;
+  readonly toolDispatched: Set<string>;
+  readonly toolErrorResults: Set<string>;
   readonly toolResults: Set<string>;
   readonly eventSeqs: Set<number>;
+  done?: Promise<void>;
 }
 export interface DshSession {
   readonly agent: NativeAgent;
@@ -131,6 +163,7 @@ export interface DshSession {
   running: RunningEffect | null;
   contextText: string[];
   busy: boolean;
+  continueQueued: boolean;
 }
 export interface DshStatus {
   readonly hostSessionId: string;

@@ -8,14 +8,17 @@ import { DSH_CAPABILITIES, capabilityGapError, err, judgeRequirements, ok, requi
 import { identity } from './mapping.js';
 import { admission, authority } from './delegation-guards.js';
 import { board, installDelegationHooks } from './delegation-hooks.js';
-import { childUsage, inspectChild, save, unknownReceipt } from './delegation-evidence.js';
+import { childUsage, inspectChild, unknownReceipt, updateRecord } from './delegation-evidence.js';
 import type { NativeAgent } from './types.js';
 import type { DelegationContext, DelegationPorts, DelegationRecord, DshDelegationBinding } from './delegation-types.js';
 export type { DelegationContext, DelegationPorts, DelegationPlan, DelegationRecord, DelegationStore, TeamAuthority } from './delegation-types.js';
 
+const QUEUED_SETTLE_WAIT_MS = 25;
+
 export function createDshDelegationBinding(ctx: DelegationContext, ports: DelegationPorts): DshDelegationBinding {
   if (ports.composition.version !== '0.2.0-rc.2') throw new Error('DSH delegation requires exact version 0.2.0-rc.2');
   const remove = installDelegationHooks(ctx, ports);
+  const inFlightSignals = new Map<string, AbortController>();
   let disposed = false;
   function current(record: DelegationRecord): HostResult<DelegationRecord> {
     const read = ports.store.get(record.key);
@@ -26,11 +29,31 @@ export function createDshDelegationBinding(ctx: DelegationContext, ports: Delega
     return rows.ok ? ok(rows.value.findLast(r => r.effect.effectId === targetId || (r.childId === targetId && r.phase !== 'settled'))
       ?? rows.value.findLast(r => r.childId === targetId) ?? null) : rows;
   }
-  async function wait(child: NativeAgent, caller: NativeAgent): Promise<void> {
-    if (child.status === 'idle') return;
+  function purgeStaleInboxMessage(child: NativeAgent, messageId: string | null): void {
+    if (messageId === null || child.inbox === undefined || typeof child.inbox.remove !== 'function') return;
+    for (const item of [...child.inbox.nextStep, ...child.inbox.nextTurn]) {
+      if (item.source?.kind === 'team-message' && item.source.messageId === messageId) {
+        child.inbox.remove(item.id);
+      }
+    }
+  }
+  async function wait(child: NativeAgent, caller: NativeAgent, awaitQueued = false, signal?: AbortSignal): Promise<void> {
+    if (child.status === 'idle') {
+      if (!awaitQueued) return;
+      const controller = new AbortController();
+      const linked = signal === undefined ? controller.signal : AbortSignal.any([signal, controller.signal]);
+      await ctx.agentTeams.waitForChange(caller, QUEUED_SETTLE_WAIT_MS, linked).catch(error => {
+        if (!linked.aborted) throw error;
+      });
+      if (child.status === 'idle') {
+        await child.whenIdle();
+        return;
+      }
+    }
     const controller = new AbortController();
-    const activity = ctx.agentTeams.waitForChange(caller, 10000, controller.signal).catch(error => {
-      if (!controller.signal.aborted) throw error;
+    const linked = signal === undefined ? controller.signal : AbortSignal.any([signal, controller.signal]);
+    const activity = ctx.agentTeams.waitForChange(caller, 10000, linked).catch(error => {
+      if (!linked.aborted) throw error;
     });
     try { await child.whenIdle(); }
     finally { controller.abort(); await activity; }
@@ -47,16 +70,17 @@ export function createDshDelegationBinding(ctx: DelegationContext, ports: Delega
     if (!observed.ok) return observed;
     const usage = child === null ? ok(record.usage) : childUsage(ports, record, child);
     if (!usage.ok) return usage;
-    const saved = save(ports, record, { receipt: observed.value, usage: usage.value,
-      phase: observed.value.status === 'unknown' ? 'unknown' : 'settled' });
+    const saved = updateRecord(ports, record.key, () => ({
+      receipt: observed.value,
+      usage: usage.value,
+      phase: observed.value.status === 'unknown' ? 'unknown' : 'settled',
+    }));
     return saved.ok ? observed : saved;
   }
   async function project(record: DelegationRecord, caller: NativeAgent): Promise<HostResult<DelegationRecord>> {
     const task = await ctx.agentTeams.createTask(caller, { subject: `Kernel ${record.effect.binding.nodeId}`,
       description: `projection-only:${record.claimId}`, writeScopes: record.grant.scope.writeResources });
-    const latest = current(record);
-    if (!latest.ok) return latest;
-    const saved = save(ports, latest.value, { taskId: task.id });
+    const saved = updateRecord(ports, record.key, () => ({ taskId: task.id }));
     if (!saved.ok) return saved;
     const checked = ports.projectBoard({ taskId: task.id, ownerSessionId: saved.value.childId!,
       nodeId: record.effect.binding.nodeId, attemptId: record.effect.binding.attemptId, ownerClaimId: record.claimId });
@@ -104,28 +128,29 @@ export function createDshDelegationBinding(ctx: DelegationContext, ports: Delega
     }
     const stored = ports.store.put(record, null);
     if (!stored.ok) return stored;
+    const controller = new AbortController();
+    inFlightSignals.set(effect.effectId, controller);
     try {
-      let childId: string, messageId: string | null = null;
+      let childId: string, messageId: string | null = null, deliveryStatus: 'accepted' | 'queued' = 'accepted';
       if (plan.value.target.kind === 'fresh') {
         const target = plan.value.target;
         const created = await ctx.agentTeams.spawnTeammate(caller, { name: target.name, description: target.description,
-          provider: target.provider, context: 'fresh', prompt: prompt.map(text => ({ type: 'text', text })), signal: new AbortController().signal });
+          provider: target.provider, context: 'fresh', prompt: prompt.map(text => ({ type: 'text', text })), signal: controller.signal });
         childId = created.member.id;
       } else {
         childId = plan.value.target.childId;
         const sent = await ctx.agentTeams.sendMessage(caller, { target: record.childName,
-          content: prompt.map(text => ({ type: 'text', text })), signal: new AbortController().signal });
+          content: prompt.map(text => ({ type: 'text', text })), signal: controller.signal });
         messageId = sent.messageId;
+        deliveryStatus = sent.status;
       }
-      const latest = current(record);
-      if (!latest.ok) return latest;
-      const running = save(ports, latest.value, { childId, messageId, phase: 'running' });
+      const running = updateRecord(ports, record.key, () => ({ childId, messageId, phase: 'running' }));
       if (!running.ok) return running;
       const child = ctx.agents.get(childId);
       if (child === undefined) return settle(running.value);
       const projection = await project(running.value, caller);
       if (!projection.ok) return projection;
-      await wait(child, caller);
+      await wait(child, caller, deliveryStatus === 'queued', controller.signal);
       const checked = await board(ctx, ports);
       if (!checked.ok) return checked;
       return settle(projection.value);
@@ -134,8 +159,10 @@ export function createDshDelegationBinding(ctx: DelegationContext, ports: Delega
       const latest = current(record);
       if (!latest.ok) return latest;
       const receipt = unknownReceipt(ports, latest.value);
-      const saved = save(ports, latest.value, { phase: 'unknown', receipt });
+      const saved = updateRecord(ports, latest.value.key, () => ({ phase: 'unknown', receipt }));
       return saved.ok ? ok(receipt) : saved;
+    } finally {
+      if (inFlightSignals.get(effect.effectId) === controller) inFlightSignals.delete(effect.effectId);
     }
   }
   const host: HostPort = {
@@ -168,13 +195,18 @@ export function createDshDelegationBinding(ctx: DelegationContext, ports: Delega
           if (!result.ok) return result;
           targets.push(...result.value.targets); continue;
         }
+        inFlightSignals.get(record.effect.effectId)?.abort();
         // Never interrupt ordinary work or a reused sibling on behalf of a settled effect.
         const child = record.childId === null ? undefined : ctx.agents.get(record.childId);
-        if (record.phase !== 'settled' && child?.status === 'running') {
-          const member = ctx.agentTeams.listMembers(admitted.value.caller).find(m => m.id === child.id && m.role === 'teammate');
-          if (member === undefined || member.name !== record.childName) return err(fail('EFK_AUTHORITY_DENIED', 'cancel target is no longer this native child'));
-          ctx.agentTeams.interrupt(admitted.value.caller, member.name);
-          await wait(child, admitted.value.caller);
+        if (record.phase !== 'settled') {
+          if (child?.status === 'running') {
+            const member = ctx.agentTeams.listMembers(admitted.value.caller).find(m => m.id === child.id && m.role === 'teammate');
+            if (member === undefined || member.name !== record.childName) return err(fail('EFK_AUTHORITY_DENIED', 'cancel target is no longer this native child'));
+            ctx.agentTeams.interrupt(admitted.value.caller, member.name);
+            await wait(child, admitted.value.caller);
+          }
+          if (child !== undefined) purgeStaleInboxMessage(child, record.messageId);
+          updateRecord(ports, record.key, () => ({ interrupted: true }));
         }
         const snapshot = record.childId === null ? ok(null) : ports.snapshot(record.childId);
         if (!snapshot.ok) return snapshot;
@@ -222,5 +254,14 @@ export function createDshDelegationBinding(ctx: DelegationContext, ports: Delega
         && request.requestIds.every(id => selected.some(r => r.requestId === id)) });
     },
   };
-  return { host, dispose() { if (disposed) return; disposed = true; remove(); } };
+  return {
+    host,
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      for (const controller of inFlightSignals.values()) controller.abort();
+      inFlightSignals.clear();
+      remove();
+    },
+  };
 }

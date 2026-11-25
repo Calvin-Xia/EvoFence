@@ -35,10 +35,34 @@ export function invocationUsage(session: DshSession, composition: DshComposition
   }
   return dedupeUsage(rows);
 }
+function sumNullable(values: readonly (number | null)[]): number | null {
+  if (values.some(v => v === null)) return null;
+  let total = 0;
+  for (const v of values) total += v!;
+  return total;
+}
 /** The L2 runtime reserves one request per effect. Never hide extra native requests in that slot. */
-export function reservedUsage(effect: Effect, rows: readonly Usage[]): readonly Usage[] {
-  if (rows.length !== 1 || effect.reservationRef === null) return [];
-  return [{ ...rows[0], requestId: effect.reservationRef }];
+export function reservedUsage(effect: Effect, rows: readonly Usage[], allowMultiStep = false): readonly Usage[] {
+  if (effect.reservationRef === null || rows.length === 0) return [];
+  if (rows.length === 1) return [{ ...rows[0], requestId: effect.reservationRef }];
+  if (!allowMultiStep) return [];
+  const firstSource = rows[0].source;
+  const source: Usage['source'] = rows.every(r => r.source === firstSource) ? firstSource : 'unknown';
+  const complete = source !== 'unknown' && rows.every(r => r.complete);
+  return [{
+    requestId: effect.reservationRef,
+    source,
+    inputUncached: sumNullable(rows.map(r => r.inputUncached)),
+    cacheRead: sumNullable(rows.map(r => r.cacheRead)),
+    cacheWrite: sumNullable(rows.map(r => r.cacheWrite)),
+    output: sumNullable(rows.map(r => r.output)),
+    reasoning: sumNullable(rows.map(r => r.reasoning)),
+    total: sumNullable(rows.map(r => r.total)),
+    estimatedUsdMicros: sumNullable(rows.map(r => r.estimatedUsdMicros)),
+    invoiceUsdMicros: sumNullable(rows.map(r => r.invoiceUsdMicros)),
+    complete,
+    evidenceRefs: rows.flatMap(r => r.evidenceRefs),
+  }];
 }
 export function nativeBoard(session: DshSession): HostResult<readonly BoardOwner[]> {
   const tasks = new Map<string, NativeTask>();

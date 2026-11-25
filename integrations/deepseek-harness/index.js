@@ -1,11 +1,34 @@
-// Checkout-only composition entry: it imports the repository's built `dist/`, which is gitignored,
-// so a fresh clone cannot load this plugin before `npm run build`. L5 owns a future published
-// core/host export surface; until then this file is not a package subpath.
-import { createDshBinding } from '../../dist/hosts/dsh/index.js';
+import { existsSync, readFileSync } from 'node:fs';
+
+async function loadDshHost() {
+  try {
+    return await import('evofence/hosts/dsh');
+  } catch (error) {
+    if (error?.code !== 'ERR_MODULE_NOT_FOUND') throw error;
+    const localDist = new URL('../../dist/hosts/dsh/index.js', import.meta.url);
+    const rootPkg = new URL('../../package.json', import.meta.url);
+    if (existsSync(localDist) && existsSync(rootPkg)) {
+      const pkg = JSON.parse(readFileSync(rootPkg, 'utf8'));
+      if (pkg.name === 'evofence') return await import(localDist.href);
+    }
+    throw error;
+  }
+}
+
+const { createDshBinding, createDefaultDshComposition } = await loadDshHost();
 
 export const name = 'evofence-cordis-runtime';
-export const inject = ['tools', 'agents', 'sessionProjections', 'evofenceRuntime'];
+export const inject = ['tools', 'agents', 'sessionProjections'];
+
+function readOptionalRuntime(ctx) {
+  if (ctx === null || typeof ctx !== 'object') return undefined;
+  if (typeof ctx.get === 'function') return ctx.get('evofenceRuntime');
+  if ('evofenceRuntime' in ctx) return ctx.evofenceRuntime;
+  return undefined;
+}
 
 export function apply(ctx) {
-  return createDshBinding(ctx, ctx.evofenceRuntime);
+  const supplied = readOptionalRuntime(ctx);
+  const composition = supplied === undefined ? createDefaultDshComposition() : supplied;
+  return createDshBinding(ctx, composition);
 }

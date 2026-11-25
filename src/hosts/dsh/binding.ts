@@ -2,17 +2,25 @@
 import { decode, fail } from '../../protocol/index.js';
 import { createSessionService } from '../../runtime/session/index.js';
 import { err, ok, type ArtifactRef, type HostResult } from '../../runtime/host-port/index.js';
+import { resolveMaxPreSteps } from './composition.js';
 import { emitObservation, healthy, stopEvolution, unexpected } from './health.js';
 import { identity, nativeBoard } from './mapping.js';
 import { createDshHost } from './port.js';
-import { registerControls } from './controls.js';
+import { registerControls, restrictAdminControls } from './controls.js';
+import { restoreSessionState, saveRecoverySnapshot } from './recovery.js';
 import type { DshBinding, DshComposition, DshSession, DshStatus, NativeAgent, NativeContext } from './types.js';
 
 export function createDshBinding(ctx: NativeContext, composition: DshComposition): DshBinding {
+  if (composition === null || typeof composition !== 'object') {
+    throw new Error('DSH binding requires a valid DshComposition');
+  }
   if (composition.version !== '0.2.0-rc.2') throw new Error('DSH binding requires exact version 0.2.0-rc.2');
+  const maxPreSteps = resolveMaxPreSteps(composition);
   const sessions = new Map<string, DshSession>();
   const attachErrors = new Map<string, ReturnType<typeof fail>>();
   const jobs = new Map<string, Promise<HostResult<unknown>>>();
+  const activeOps = new Map<string, Promise<HostResult<unknown>>>();
+  const agentCleanups = new Map<string, () => void>();
   const disposers: (() => void)[] = [];
   let disposed = false;
 
@@ -56,7 +64,7 @@ export function createDshBinding(ctx: NativeContext, composition: DshComposition
       const runtime = createSessionService({ ...composition.ports, host });
       owned = { agent, request, host, runtime, observations: [], boardLinks: new Map(), receipts: new Map(),
         usages: new Map(), dispatched: new Map(), fault: null, pauseError: null, disposed: false,
-        running: null, contextText: [], busy: false };
+        running: null, contextText: [], busy: false, continueQueued: false };
       s = owned;
       const opened = source === 'resume' ? runtime.open(request) : runtime.create(request);
       if (!opened.ok) { attachErrors.set(agent.id, opened.error); return opened; }
@@ -64,12 +72,16 @@ export function createDshBinding(ctx: NativeContext, composition: DshComposition
       if (source === 'resume') {
         const state = runtime.read(request.sessionId);
         if (!state.ok) return state;
+        restoreSessionState(ctx, composition, s, state.value);
         if (state.value.dispatchMode === 'active') {
           const paused = runtime.pause(request.sessionId, { commandId: identity(composition, 'dsh-reopen', [agent.id, state.value.revision]),
             expectedRevision: state.value.revision, reason: 'native-reopen-needs-readmission' });
           if (!paused.ok) { stopEvolution(s, composition, paused.error); return paused; }
         }
       }
+      agentCleanups.get(agent.id)?.();
+      const unrestrict = restrictAdminControls(agent);
+      if (unrestrict !== null) agentCleanups.set(agent.id, unrestrict);
       emitObservation(s, composition, { type: `agent/${source}`, hostSessionId: agent.id, seq: null, callId: null, isError: null });
       return status(agent.id);
     } catch {
@@ -86,12 +98,20 @@ export function createDshBinding(ctx: NativeContext, composition: DshComposition
     if (!health.ok) return health;
     if (s.busy) return err(fail('EFK_REVISION_CONFLICT', 'another EvoFence operation owns this native session', [id]));
     s.busy = true;
-    try {
-      const result = await work(s);
-      if (!result.ok) stopEvolution(s, composition, result.error);
-      return result;
-    } catch { return err(unexpected(s, composition, 'runtime-operation')); }
-    finally { s.busy = false; }
+    let run!: Promise<HostResult<unknown>>;
+    run = (async () => {
+      try {
+        const result = await work(s);
+        if (!result.ok) stopEvolution(s, composition, result.error);
+        return result;
+      } catch { return err(unexpected(s, composition, 'runtime-operation')); }
+      finally {
+        s.busy = false;
+        if (activeOps.get(id) === run) activeOps.delete(id);
+      }
+    })();
+    activeOps.set(id, run);
+    return run;
   }
   const binding: DshBinding = {
     attach, session, status,
@@ -125,20 +145,31 @@ export function createDshBinding(ctx: NativeContext, composition: DshComposition
       if (!found.ok) return found;
       const s = found.value, health = healthy(s);
       if (!health.ok) return health;
-      if (s.busy) return err(fail('EFK_REVISION_CONFLICT', 'EvoFence continuation already queued', [id]));
-      s.busy = true;
-      // A native tool returns before its current turn can become idle. Queue once, then reuse
-      // that same agent; never await our own loop inside the tool implementation.
+      if (s.continueQueued) return err(fail('EFK_REVISION_CONFLICT', 'EvoFence continuation already queued', [id]));
+      s.continueQueued = true;
+      // A native tool returns before its current turn can become idle. Queue once, wait for idle and any
+      // enclosing operation to commit, then reuse that same agent; never deadlock inside the tool body.
       const job = (async () => {
-        try { await s.agent.whenIdle(); }
-        catch { s.busy = false; return err(unexpected(s, composition, 'continue-idle')); }
-        s.busy = false;
+        try {
+          await s.agent.whenIdle();
+          const inflight = activeOps.get(id);
+          if (inflight !== undefined) await inflight;
+        } catch {
+          s.continueQueued = false;
+          return err(unexpected(s, composition, 'continue-idle'));
+        }
+        s.continueQueued = false;
         return binding.step(id);
       })();
       jobs.set(id, job);
       return ok(undefined);
     },
-    async settle(id) { return jobs.has(id) ? jobs.get(id)! : err(fail('EFK_EFFECT_UNKNOWN', 'no queued continuation', [id])); },
+    async settle(id) {
+      const job = jobs.get(id);
+      if (job === undefined) return err(fail('EFK_EFFECT_UNKNOWN', 'no queued continuation', [id]));
+      try { return await job; }
+      finally { if (jobs.get(id) === job) jobs.delete(id); }
+    },
     projectBoard(id, link) {
       const found = session(id);
       if (!found.ok) return found;
@@ -146,6 +177,7 @@ export function createDshBinding(ctx: NativeContext, composition: DshComposition
       s.boardLinks.set(link.taskId, link);
       const board = nativeBoard(s);
       if (!board.ok) { s.boardLinks.delete(link.taskId); stopEvolution(s, composition, board.error); return board; }
+      saveRecoverySnapshot(ctx, composition, s);
       return ok(undefined);
     },
     dispose() {
@@ -155,6 +187,10 @@ export function createDshBinding(ctx: NativeContext, composition: DshComposition
         stopEvolution(s, composition, fail('EFK_ACTIVATION_UNCONFIRMED', 'Cordis binding uninstalled; no unconfirmed promotion', [s.agent.id]));
         s.disposed = true;
       }
+      for (const cleanup of agentCleanups.values()) cleanup();
+      agentCleanups.clear();
+      jobs.clear();
+      activeOps.clear();
       for (const remove of disposers.reverse()) remove();
     },
   };
@@ -164,6 +200,8 @@ export function createDshBinding(ctx: NativeContext, composition: DshComposition
     if (s === undefined) return;
     stopEvolution(s, composition, fail('EFK_HOST_SESSION_MISMATCH', 'native agent disposed; explicit resume required', [agent.id]));
     s.disposed = true;
+    agentCleanups.get(agent.id)?.();
+    agentCleanups.delete(agent.id);
   }));
   disposers.push(ctx.on('agent/status', ({ agent, status: nativeStatus }) => {
     const s = current(agent);
@@ -174,12 +212,14 @@ export function createDshBinding(ctx: NativeContext, composition: DshComposition
     const s = current(agent);
     if (s === undefined || s.running === null || decision.kind !== 'enter') return decision;
     s.running.preSteps++;
-    // The frozen runtime has one reservation per effect. Subsequent loop requests need another
-    // explicit effect; ordinary host turns are untouched by this single-invocation bound.
-    if (s.running.preSteps > 1) { unexpected(s, composition, 'unreserved-continuation'); return { kind: 'reject' }; }
+    if (s.running.preSteps > maxPreSteps) { unexpected(s, composition, 'unreserved-continuation'); return { kind: 'reject' }; }
     if (!healthy(s).ok) return decision;
-    try { return { ...decision, messages: [...decision.messages, ...s.contextText.map(composition.helpers.message)] }; }
-    catch { unexpected(s, composition, 'context-hook'); return decision; }
+    if (s.running.preSteps > 1 || s.contextText.length === 0) return decision;
+    try {
+      const injected = s.contextText.map(composition.helpers.message);
+      s.contextText = [];
+      return { ...decision, messages: [...decision.messages, ...injected] };
+    } catch { unexpected(s, composition, 'context-hook'); return decision; }
   }));
   disposers.push(ctx.on('tools/pre-execute', async (exec, next) => {
     const s = exec.agent === undefined ? undefined : current(exec.agent);
@@ -191,10 +231,28 @@ export function createDshBinding(ctx: NativeContext, composition: DshComposition
       return allowed.ok ? next() : { kind: 'deny', reason: allowed.error.code };
     } catch { unexpected(s, composition, 'tool-policy-hook'); return { kind: 'deny', reason: 'EvoFence tool policy failed' }; }
   }));
+  if (typeof ctx.tools.guard === 'function') {
+    disposers.push(ctx.tools.guard(exec => {
+      const s = exec.agent === undefined ? undefined : current(exec.agent);
+      if (s === undefined || s.running === null) return undefined;
+      if (!healthy(s).ok) return 'EvoFence execution is unconfirmed';
+      if (!s.running.toolGates.has(exec.callId)) {
+        unexpected(s, composition, 'tool-policy-hook');
+        return 'EvoFence tool policy hook did not run';
+      }
+      return undefined;
+    }));
+  }
+  disposers.push(ctx.on('tools/execute', (exec, next) => {
+    const s = exec.agent === undefined ? undefined : current(exec.agent);
+    s?.running?.toolDispatched.add(exec.callId);
+    return next();
+  }));
   disposers.push(ctx.on('tools/result', (exec, result) => {
     const s = exec.agent === undefined ? undefined : current(exec.agent);
     if (s === undefined) return;
     s.running?.toolResults.add(exec.callId);
+    if (result.isError) s.running?.toolErrorResults.add(exec.callId);
     emitObservation(s, composition, { type: 'tools/result', hostSessionId: s.agent.id, seq: null, callId: exec.callId, isError: result.isError });
   }));
   disposers.push(ctx.on('session/event', (nativeSession, event) => {
@@ -208,7 +266,7 @@ export function createDshBinding(ctx: NativeContext, composition: DshComposition
     init: header => ({ hostSessionId: header.id, lastSeq: -1, requests: 0 }),
     apply: (state, event) => ({ ...state, lastSeq: event.seq,
       requests: state.requests + (event.type === 'assistant/message' || event.type === 'assistant/attempt' ? 1 : 0) }),
-    wire: { viewSchema: schema, view: state => state } }));
+    wire: { viewSchema: schema, view: state => ({ hostSessionId: state.hostSessionId, lastSeq: state.lastSeq, requests: state.requests }) } }));
   disposers.push(...registerControls(ctx, composition.helpers, binding));
   ctx.effect(() => () => binding.dispose(), 'evofence native session binding');
   for (const agent of ctx.agents.list()) binding.attach(agent, 'existing');

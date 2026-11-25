@@ -40,6 +40,8 @@ export interface DelegationRecord {
   readonly usage: readonly Usage[];
   readonly preSteps: number; readonly unconfirmed: boolean;
   readonly gatedCalls: readonly string[]; readonly resultCalls: readonly string[];
+  readonly dispatchedCalls?: readonly string[]; readonly errorCalls?: readonly string[];
+  readonly interrupted?: boolean;
 }
 /** Injected durable CAS, scoped to this parent. No default in-memory backend is selected. */
 export interface DelegationStore {

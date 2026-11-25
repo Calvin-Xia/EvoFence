@@ -1,7 +1,7 @@
 {
   "name": "@local/evofence-deepseek-harness",
   "version": "0.1.1",
-  "description": "Native EvoFence session binding for DeepSeek Harness (checkout composition)",
+  "description": "Native EvoFence session binding for DeepSeek Harness",
   "private": true,
   "license": "MIT",
   "type": "module",
@@ -18,13 +18,16 @@
     "directory": "integrations/deepseek-harness"
   },
   "engines": {
-    "node": "^22.19.0 || >=24.0.0",
+    "node": ">=22.13.0",
     "dsh": "0.2.0-rc.2"
   },
   "dependencies": {
     "evofence": "0.5.1"
   },
   "peerDependencies": {
+    "@deepseek-ai/cordis": "~4.0.4",
+    "@deepseek-ai/dsh-agent": "0.2.0-rc.2",
+    "@deepseek-ai/dsh-session-projection": "0.2.0-rc.2",
     "@deepseek-ai/dsh-tools": "0.2.0-rc.2"
   },
   "dsh": {

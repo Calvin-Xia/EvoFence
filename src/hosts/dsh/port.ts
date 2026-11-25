@@ -5,8 +5,10 @@ import { canonical } from '../../kernel/store/index.js';
 import { DSH_CAPABILITIES, capabilityGapError, contextRequirements, err, judgeRequirements, ok,
   requiredCapabilities, usageIsComplete, type ContextPlan, type Effect, type HostPort, type HostResult,
   type HostGuarantee, type Receipt, type ReconcileOutcome } from '../../runtime/host-port/index.js';
+import { resolveMaxPreSteps } from './composition.js';
 import { healthy, stopEvolution, unexpected } from './health.js';
 import { identity, invocationUsage, nativeBoard, reservedUsage } from './mapping.js';
+import { saveRecoverySnapshot } from './recovery.js';
 import type { DshComposition, DshSession, NativeContext, RunningEffect } from './types.js';
 
 export function contextPacket(composition: DshComposition, plan: ContextPlan): HostResult<string[]> {
@@ -22,12 +24,20 @@ export function contextPacket(composition: DshComposition, plan: ContextPlan): H
   return ok(packet);
 }
 function receipt(session: DshSession, composition: DshComposition, effect: Effect, status: Receipt['status'],
-  invocation: string | null, observability: string[], error: Receipt['error'] = null): Receipt {
+  invocation: string | null, observability: string[], error: Receipt['error'] = null, allowMultiStep = false): Receipt {
   return { protocol: effect.protocol, receiptId: identity(composition, 'dsh-receipt', [effect.effectId, status, invocation]),
     effectId: effect.effectId, hostInvocationId: invocation, binding: effect.binding,
-    status, artifactRefs: [], usage: reservedUsage(effect, session.usages.get(effect.effectId) ?? []), observability, error };
+    status, artifactRefs: [], usage: reservedUsage(effect, session.usages.get(effect.effectId) ?? [], allowMultiStep), observability, error };
+}
+function toolHookCovered(running: RunningEffect, callId: string): boolean {
+  if (!running.toolResults.has(callId)) return false;
+  if (running.toolGates.has(callId)) return true;
+  // Earlier host tools/pre-execute policy may deny/cancel before our listener; that records an error result without dispatch.
+  return running.toolErrorResults.has(callId) && !running.toolDispatched.has(callId);
 }
 export function createDshHost(ctx: NativeContext, composition: DshComposition, getSession: () => DshSession): HostPort {
+  const maxPreSteps = resolveMaxPreSteps(composition);
+  const allowMultiStep = maxPreSteps > 1;
   function sessionFor(id: string): HostResult<DshSession> {
     const session = getSession();
     if (session.request.sessionId !== id || ctx.agents.get(session.agent.id) !== session.agent) {
@@ -82,7 +92,7 @@ export function createDshHost(ctx: NativeContext, composition: DshComposition, g
         const outcome = await host.cancel({ sessionId: effect.binding.sessionId, targetIds: effect.payload.targetIds });
         if (!outcome.ok) return outcome;
         return ok(receipt(session, composition, effect, outcome.value.status, null,
-          outcome.value.targets.flatMap(t => t.observability), outcome.value.error));
+          outcome.value.targets.flatMap(t => t.observability), outcome.value.error, allowMultiStep));
       }
       if (session.agent.status !== 'idle' || session.running !== null) {
         return err(fail('EFK_REVISION_CONFLICT', 'native session is busy; continue after its ordinary work settles', [session.agent.id]));
@@ -107,10 +117,12 @@ export function createDshHost(ctx: NativeContext, composition: DshComposition, g
           return err(fail('EFK_SCHEMA_INVALID', 'native tool arguments are not JSON', [effect.effectId]));
         }
       }
-      const running: RunningEffect = { effect, fromSeq: session.agent.session.snapshotEvents().length,
-        preSteps: 0, toolGates: new Set(), toolResults: new Set(), eventSeqs: new Set() };
+      const controller = new AbortController();
+      const running: RunningEffect = { effect, fromSeq: session.agent.session.snapshotEvents().length, controller,
+        preSteps: 0, toolGates: new Set(), toolDispatched: new Set(), toolErrorResults: new Set(), toolResults: new Set(), eventSeqs: new Set() };
       session.running = running;
       session.dispatched.set(effect.idempotencyKey, signature);
+      saveRecoverySnapshot(ctx, composition, session);
       try {
         let status: Receipt['status'];
         let nativeId: string | null;
@@ -119,39 +131,49 @@ export function createDshHost(ctx: NativeContext, composition: DshComposition, g
           session.agent.followup(composition.helpers.message(`EvoFence node ${effect.binding.nodeId}; execute the admitted context packet.`));
           await session.agent.whenIdle();
           const events = session.agent.session.snapshotEvents().slice(running.fromSeq);
-          const usage = invocationUsage(session, composition, events);
-          if (!usage.ok) { stopEvolution(session, composition, usage.error); return usage; }
-          session.usages.set(effect.effectId, usage.value);
-          if (usage.value.length > 1) stopEvolution(session, composition,
-            fail('EFK_USAGE_INCOMPLETE', 'multiple native invocations cannot settle one reserved request; reconcile and re-authorize', [effect.effectId]));
           const end = events.findLast(e => e.type === 'turn/end');
           const invoked = events.some(e => e.type === 'assistant/message' || e.type === 'assistant/attempt');
           nativeId = invoked ? identity(composition, 'dsh-turn', [session.agent.id, end?.data.turn, running.fromSeq]) : null;
+          observability.push(...events.map(e => identity(composition, 'dsh-event', [session.agent.id, e.seq])));
+          const usage = invocationUsage(session, composition, events);
+          if (!usage.ok) {
+            stopEvolution(session, composition, usage.error);
+            const failedReceipt = receipt(session, composition, effect, 'unknown', nativeId, observability, usage.error, allowMultiStep);
+            session.receipts.set(effect.effectId, failedReceipt);
+            saveRecoverySnapshot(ctx, composition, session);
+            return ok(failedReceipt);
+          }
+          session.usages.set(effect.effectId, usage.value);
+          if (usage.value.length > maxPreSteps) stopEvolution(session, composition,
+            fail('EFK_USAGE_INCOMPLETE', 'multiple native invocations cannot settle one reserved request; reconcile and re-authorize', [effect.effectId]));
           status = end?.data.reason?.kind === 'completed' ? 'completed' : end?.data.reason?.kind === 'aborted' ? 'cancelled'
             : end?.data.reason?.kind === 'error' ? 'failed' : 'unknown';
           // A removed callback is reachable even with a healthy native loop. Transcript outcome
           // alone cannot confirm our policy/context path; pause, preserve the actual host log.
-          if (running.preSteps !== 1 || events.some(e => !running.eventSeqs.has(e.seq))
-            || events.some(e => e.type === 'tool/call' && (!running.toolGates.has(e.data.callId!) || !running.toolResults.has(e.data.callId!)))) {
+          if (running.preSteps < 1 || running.preSteps > maxPreSteps || events.some(e => !running.eventSeqs.has(e.seq))
+            || events.some(e => e.type === 'tool/call' && !toolHookCovered(running, e.data.callId!))) {
             unexpected(session, composition, 'hook-coverage');
           }
-          observability.push(...events.map(e => identity(composition, 'dsh-event', [session.agent.id, e.seq])));
         } else {
           nativeId = identity(composition, 'dsh-tool', [session.agent.id, effect.effectId]);
-          const result = await ctx.tools.execute({ agent: session.agent, callId: nativeId, name: effect.payload.toolName!,
-            arguments: args, signal: new AbortController().signal });
-          status = result.isError ? 'failed' : 'completed';
-          if (!running.toolGates.has(nativeId) || !running.toolResults.has(nativeId)) unexpected(session, composition, 'tool-hook-coverage');
+          const execution = ctx.tools.execute({ agent: session.agent, callId: nativeId, name: effect.payload.toolName!,
+            arguments: args, signal: controller.signal });
+          running.done = execution.then(() => undefined, () => undefined);
+          const result = await execution;
+          status = controller.signal.aborted && result.isError ? 'cancelled' : result.isError ? 'failed' : 'completed';
+          if (!toolHookCovered(running, nativeId)) unexpected(session, composition, 'tool-hook-coverage');
           observability.push(nativeId);
         }
         if (session.fault !== null || session.disposed) status = 'unknown';
-        const result = receipt(session, composition, effect, status, nativeId, observability, session.fault);
+        const result = receipt(session, composition, effect, status, nativeId, observability, session.fault, allowMultiStep);
         session.receipts.set(effect.effectId, result);
+        saveRecoverySnapshot(ctx, composition, session);
         return ok(result);
       } catch {
         const error = unexpected(session, composition, 'native-execute');
-        const result = receipt(session, composition, effect, 'unknown', null, [], error);
+        const result = receipt(session, composition, effect, 'unknown', null, [], error, allowMultiStep);
         session.receipts.set(effect.effectId, result);
+        saveRecoverySnapshot(ctx, composition, session);
         return ok(result);
       } finally { session.running = null; session.contextText = []; }
     },
@@ -167,15 +189,30 @@ export function createDshHost(ctx: NativeContext, composition: DshComposition, g
       if (!admitted.ok) return admitted;
       const session = admitted.value;
       // Tool and delegated-child stop guarantees remain unknown. Only this binding's active
-      // loop is cancellable; an arbitrary id must never cancel the user's ordinary work.
+      // loop or tool signal is cancellable; an arbitrary id must never cancel the user's ordinary work.
       const active = session.running;
-      const matches = active !== null && active.effect.kind === 'host.agent' && request.targetIds.includes(active.effect.effectId);
-      if (matches) { session.agent.cancel({ kind: 'user' }, { keepInbox: true }); await session.agent.whenIdle(); }
-      const aborted = matches && session.agent.session.snapshotEvents().slice(active.fromSeq)
-        .some(e => e.type === 'turn/end' && e.data.reason?.kind === 'aborted');
-      const targets = request.targetIds.map(targetId => ({ targetId,
-        confirmation: aborted && targetId === active!.effect.effectId ? 'native-ack' as const : 'unconfirmed' as const,
-        observability: aborted && targetId === active!.effect.effectId ? ['native-aborted-turn-and-idle'] : [] }));
+      const matches = active !== null && request.targetIds.includes(active.effect.effectId);
+      if (matches) {
+        active.controller.abort();
+        if (active.effect.kind === 'host.agent') {
+          session.agent.cancel({ kind: 'user' }, { keepInbox: true });
+          await session.agent.whenIdle();
+        } else if (active.effect.kind === 'host.tool') {
+          await active.done;
+        }
+      }
+      const aborted = matches && active.effect.kind === 'host.agent'
+        && session.agent.session.snapshotEvents().slice(active.fromSeq)
+          .some(e => e.type === 'turn/end' && e.data.reason?.kind === 'aborted');
+      const targets = request.targetIds.map(targetId => {
+        if (aborted && targetId === active!.effect.effectId) {
+          return { targetId, confirmation: 'native-ack' as const, observability: ['native-aborted-turn-and-idle'] };
+        }
+        const toolAborted = matches && active.effect.kind === 'host.tool' && targetId === active.effect.effectId
+          && active.controller.signal.aborted;
+        return { targetId, confirmation: 'unconfirmed' as const,
+          observability: toolAborted ? ['native-tool-signal-aborted'] : [] };
+      });
       const confirmed = targets.length > 0 && targets.every(t => t.confirmation === 'native-ack');
       return ok({ status: confirmed ? 'cancelled' : 'unknown', targets,
         error: confirmed ? null : fail('EFK_CANCEL_UNCONFIRMED', 'native cancellation targets are unconfirmed', request.targetIds) });

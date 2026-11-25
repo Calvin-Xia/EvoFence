@@ -1,7 +1,24 @@
 /** Native operations receive the exact ToolRuntime caller, not a caller-selected session id. */
 import { decode, fail } from '../../protocol/index.js';
 import { err, type ArtifactRef, type HostResult } from '../../runtime/host-port/index.js';
-import type { DshBinding, NativeContext, NativeExecution, NativeHelpers } from './types.js';
+import type { DshBinding, NativeAgent, NativeContext, NativeExecution, NativeHelpers } from './types.js';
+
+export const RESTRICTED_CONTROL_TOOLS = [
+  'evofence_pause',
+  'evofence_resume',
+  'evofence_reconcile',
+  'evofence_evaluate',
+] as const;
+
+export function restrictAdminControls(agent: NativeAgent): (() => void) | null {
+  const restrict = agent.ctx?.tools?.restrict;
+  if (typeof restrict !== 'function') return null;
+  try {
+    return restrict.call(agent.ctx!.tools, { deny: [...RESTRICTED_CONTROL_TOOLS] });
+  } catch {
+    return null;
+  }
+}
 
 export function registerControls(ctx: NativeContext, helpers: NativeHelpers, binding: DshBinding): (() => void)[] {
   function caller(exec: NativeExecution): HostResult<string> {
@@ -17,11 +34,21 @@ export function registerControls(ctx: NativeContext, helpers: NativeHelpers, bin
     { name: 'evofence_continue', description: 'Queue one admitted EvoFence round in this same native session after the current turn settles.',
       parameters: {}, run: async id => binding.continue(id) },
     { name: 'evofence_pause', description: 'Pause EvoFence dispatch while ordinary host work continues.',
-      parameters: { reason: { type: 'string', required: true } }, run: async (id, args) => binding.pause(id, (args as { reason: string }).reason) },
+      parameters: { reason: { type: 'string', required: true } }, run: async (id, args) => {
+        const reason = (args as { reason?: unknown } | null)?.reason;
+        if (typeof reason !== 'string' || reason.length === 0) {
+          return err(fail('EFK_SCHEMA_INVALID', 'pause reason must be a non-empty string'));
+        }
+        return binding.pause(id, reason);
+      } },
     { name: 'evofence_resume', description: 'Re-admit the paused journal with the explicit pinned manifest, advancing epoch without replaying unknown effects.',
       parameters: { manifestRefJson: { type: 'string', required: true } }, run: async (id, args) => {
+        const manifestRefJson = (args as { manifestRefJson?: unknown } | null)?.manifestRefJson;
+        if (typeof manifestRefJson !== 'string') {
+          return err(fail('EFK_SCHEMA_INVALID', 'manifest reference must be a JSON string'));
+        }
         let input: unknown;
-        try { input = JSON.parse((args as { manifestRefJson: string }).manifestRefJson); }
+        try { input = JSON.parse(manifestRefJson); }
         catch (error) {
           if (!(error instanceof SyntaxError)) throw error;
           return err(fail('EFK_SCHEMA_INVALID', 'manifest reference is not JSON'));
@@ -33,7 +60,13 @@ export function registerControls(ctx: NativeContext, helpers: NativeHelpers, bin
       parameters: {}, run: id => binding.reconcile(id) },
     { name: 'evofence_evaluate', description: 'Submit this effect to the registered independent task evaluator.',
       parameters: { effectId: { type: 'string', required: true } },
-      run: (id, args) => binding.evaluate(id, (args as { effectId: string }).effectId) },
+      run: async (id, args) => {
+        const effectId = (args as { effectId?: unknown } | null)?.effectId;
+        if (typeof effectId !== 'string' || effectId.length === 0) {
+          return err(fail('EFK_SCHEMA_INVALID', 'effectId must be a non-empty string'));
+        }
+        return binding.evaluate(id, effectId);
+      } },
   ];
   return operations.map(operation => ctx.tools.register(helpers.defineTool({ name: operation.name,
     description: operation.description, parameters: operation.parameters,

@@ -48,8 +48,21 @@ export function admission(ctx: DelegationContext, ports: DelegationPorts, author
     if (member === undefined || native === undefined || native.status !== 'idle') {
       return err(fail('EFK_HOST_SESSION_MISMATCH', 'handoff needs an exact idle member of this native Team', [plan.target.childId]));
     }
+    if (native.inbox !== undefined) {
+      const priorRows = ports.store.list();
+      if (!priorRows.ok) return priorRows;
+      const staleIds = new Set(priorRows.value
+        .filter(r => r.childId === native.id && r.messageId !== null && (r.interrupted || r.phase === 'settled' || r.receipt?.status === 'cancelled'))
+        .map(r => r.messageId!));
+      for (const item of [...native.inbox.nextStep, ...native.inbox.nextTurn]) {
+        const msgId = item.source?.kind === 'team-message' ? item.source.messageId : undefined;
+        if (msgId !== undefined && staleIds.has(msgId) && native.inbox.remove?.(item.id) === true) continue;
+        return err(fail('EFK_CLAIM_CONFLICT', 'existing child has pending unclaimed inbox work; clear before handoff', [native.id]));
+      }
+    }
     childId = native.id; childName = member.name;
-    fromSeq = native.session.snapshotEvents().at(-1)!.seq + 1;
+    const lastEvent = native.session.snapshotEvents().at(-1);
+    fromSeq = lastEvent === undefined ? 0 : lastEvent.seq + 1;
   } else {
     // Fork/provider substitution is an unprobed boundary, not an implicit fallback.
     if (plan.target.provider !== 'spawn') return err(fail('EFK_CAPABILITY_UNSUPPORTED', 'only pinned fresh spawn is enabled'));

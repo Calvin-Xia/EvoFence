@@ -382,19 +382,24 @@ test('all five host integrations document admission; CLI integrations expose the
   assert.match(await read(files[2]), /name: 'evofence_doctor'/);
   assert.match(await read(files[3]), /evofence_doctor/);
   // DSH now binds the existing native session, rather than dispatching the legacy CLI.
-  // Check its explicit admission seam without imposing CLI configuration on the native host.
+  // Check its explicit admission seam and optional default composition without imposing CLI configuration.
   const nativeReadme = await read('integrations/deepseek-harness/README.md');
-  assert.match(nativeReadme, /explicit `evofenceRuntime` service/);
+  assert.match(nativeReadme, /treats `evofenceRuntime` as an \*\*optional\*\* service/);
   assert.match(nativeReadme, /Exact host `version`/);
-  assert.match(nativeReadme, /caller must provision the composition service before mounting the plugin/);
+  assert.match(nativeReadme, /createDefaultDshComposition\(\)/);
   assert.match(nativeReadme, /launches no CLI subprocess/);
   const entry = await import('../integrations/deepseek-harness/index.js');
   assert.equal(entry.name, 'evofence-cordis-runtime');
-  assert.deepEqual(entry.inject, ['tools', 'agents', 'sessionProjections', 'evofenceRuntime']);
+  assert.deepEqual(entry.inject, ['tools', 'agents', 'sessionProjections']);
   assert.equal(typeof entry.apply, 'function');
   const source = await read('integrations/deepseek-harness/index.js');
-  assert.match(source, /from ['"]\.\.\/\.\.\/dist\/hosts\/dsh\/index\.js['"]/);
+  assert.match(source, /['"]evofence\/hosts\/dsh['"]/);
   assert.doesNotMatch(source, /node:child_process|runEvolution|runEvoFence/);
+  const patchYml = await read('integrations/deepseek-harness/cordis.patch.yml');
+  assert.match(patchYml, /id:\s*evofence-cordis-runtime/);
+  const rootPkg = await readJson('package.json');
+  const dshPkg = await readJson('integrations/deepseek-harness/package.json');
+  assert.equal(dshPkg.engines.node, rootPkg.engines.node);
 });
 
 test('the public package API adds verifyBundle without changing existing export shapes', () => {

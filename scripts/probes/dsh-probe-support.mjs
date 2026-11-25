@@ -9,8 +9,36 @@ import { spawnSync } from 'node:child_process';
 export const expectedVersion = '0.2.0-rc.2';
 export const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 export const outputRoot = path.join(root, '.evofence/out/probes/dsh');
-export const packageRoot = path.resolve(process.env.EVOFENCE_DSH_PACKAGE_ROOT
-  ?? path.join(os.homedir(), 'AppData/Roaming/npm/node_modules/@deepseek-ai/dsh'));
+export function resolvePackageRoot(env = process.env, platform = process.platform, homedir = os.homedir()) {
+  if (env.EVOFENCE_DSH_PACKAGE_ROOT) {
+    return path.resolve(env.EVOFENCE_DSH_PACKAGE_ROOT);
+  }
+  const candidates = [
+    env.APPDATA ? path.join(env.APPDATA, 'npm/node_modules/@deepseek-ai/dsh') : null,
+    env.npm_config_prefix
+      ? path.join(env.npm_config_prefix, platform === 'win32' ? 'node_modules' : 'lib/node_modules', '@deepseek-ai/dsh')
+      : null,
+    path.join(path.dirname(process.execPath), platform === 'win32' ? 'node_modules' : '../lib/node_modules', '@deepseek-ai/dsh'),
+    platform === 'win32' ? path.join(homedir, 'AppData/Roaming/npm/node_modules/@deepseek-ai/dsh') : null,
+    path.join(homedir, '.npm-global/lib/node_modules/@deepseek-ai/dsh'),
+    '/usr/local/lib/node_modules/@deepseek-ai/dsh',
+    '/usr/lib/node_modules/@deepseek-ai/dsh',
+  ].filter(Boolean);
+  for (const candidate of candidates) {
+    if (fs.existsSync(path.join(candidate, 'package.json'))) return path.resolve(candidate);
+  }
+  const npmCmd = platform === 'win32' ? 'npm.cmd' : 'npm';
+  const probed = spawnSync(npmCmd, ['root', '-g'], { encoding: 'utf8', shell: platform === 'win32', timeout: 5000 });
+  if (probed.status === 0 && probed.stdout) {
+    const globalRoot = probed.stdout.trim();
+    if (globalRoot) {
+      const candidate = path.join(globalRoot, '@deepseek-ai/dsh');
+      if (fs.existsSync(path.join(candidate, 'package.json'))) return path.resolve(candidate);
+    }
+  }
+  return path.resolve(candidates[0]);
+}
+export const packageRoot = resolvePackageRoot();
 export const readJson = file => JSON.parse(fs.readFileSync(file, 'utf8'));
 const digest = file => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 const outputFiles = new Set(['VERSION-PIN.json', 'HOST-MANIFEST.json', 'offline-trace.json', 'live-trace.json']);
@@ -148,7 +176,12 @@ export async function loadNative() {
 }
 
 export function provenance() {
-  const logRoot = path.join(os.homedir(), 'AppData/Local/npm-cache/_logs');
+  const logCandidates = [
+    process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'npm-cache/_logs') : null,
+    path.join(os.homedir(), 'AppData/Local/npm-cache/_logs'),
+    path.join(os.homedir(), '.npm/_logs'),
+  ].filter(Boolean);
+  const logRoot = logCandidates.find(dir => fs.existsSync(dir)) ?? logCandidates[0];
   const evidence = [], missingEvidenceFiles = [];
   for (const filename of ['2026-10-01T10_00_16_268Z-debug-0.log', '2026-10-01T10_00_20_719Z-debug-0.log']) {
     const file = path.join(logRoot, filename);
@@ -161,6 +194,11 @@ export function provenance() {
   const logSequenceVerified = evidence.length === 2 && evidence.every(item => item.observedArgv);
   const integrationFile = path.join(root, 'integrations/deepseek-harness/package.json');
   const integration = readJson(integrationFile);
+  const dshPeers = Object.entries(integration.peerDependencies ?? {})
+    .filter(([pkgName]) => pkgName === '@deepseek-ai/dsh' || pkgName.startsWith('@deepseek-ai/dsh-'));
+  const compatibleWithDeclaredExactVersions = integration.engines?.dsh === expectedVersion
+    && dshPeers.length > 0
+    && dshPeers.every(([, version]) => version === expectedVersion);
   return {
     drift: { observedExternalChange: true, from: '0.1.7-rc.1', to: expectedVersion,
       observationSource: 'Orchestrator session report; historical transition is not independently reproduced by this artifact',
@@ -182,7 +220,7 @@ export function provenance() {
     integrationGap: { file: 'integrations/deepseek-harness/package.json', sha256: digest(integrationFile),
       name: integration.name, version: integration.version, engines: integration.engines,
       peerDependencies: integration.peerDependencies, observedHostVersion: expectedVersion,
-      compatibleWithDeclaredExactVersions: false, runtimeCompatibility: 'unverified', mutated: false },
+      compatibleWithDeclaredExactVersions, runtimeCompatibility: 'unverified', mutated: false },
   };
 }
 
