@@ -5,6 +5,7 @@
  * pointer, and Claude's USD-budget formatter). The public entry `src/lib/adapter.ts`
  * re-exports `claudeCodeArgs` / `piArgs` so the domain boundary is unchanged.
  */
+import { convertUsd } from '../gate/budget.js';
 import { EvoFenceError } from './errors.js';
 
 export const TASK_POINTER = 'Read and follow .evofence-task.md. Complete the requested EvoFence phase and stop.';
@@ -23,33 +24,13 @@ export function openCodeArgs({ model, agent }: { model?: string | null; agent?: 
   return args;
 }
 
-/**
- * Local copy of the USD → micro-dollar conversion. Kept separate from the runner's copy on
- * purpose: the two throw the same code with different messages, and that text is part of the
- * observed contract (`Claude USD budget ...`).
- */
+/** Claude diagnostics are part of the adapter contract. */
 export function usdToMicros(value: number, rounding: 'floor' | 'ceil' = 'floor'): number {
-  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
-    throw new EvoFenceError('INVALID_BUDGET', 'Claude USD budget must be a finite, non-negative number.');
-  }
-  const match = value.toString().toLowerCase().match(/^(\d+)(?:\.(\d*))?(?:e([+-]?\d+))?$/);
-  if (!match) throw new EvoFenceError('INVALID_BUDGET', 'Claude USD budget could not be represented as a decimal amount.');
-  const fraction = match[2] ?? '';
-  const digits = BigInt(`${match[1]}${fraction}`);
-  if (digits === 0n) return 0;
-  const shift = 6 - fraction.length + Number(match[3] ?? 0);
-  let micros: bigint;
-  if (shift >= 0) {
-    micros = digits * (10n ** BigInt(shift));
-  } else {
-    const divisor = 10n ** BigInt(-shift);
-    micros = digits / divisor;
-    if (rounding === 'ceil' && digits % divisor !== 0n) micros += 1n;
-  }
-  if (micros > BigInt(Number.MAX_SAFE_INTEGER)) {
-    throw new EvoFenceError('INVALID_BUDGET', 'Claude USD amount exceeds EvoFence safe accounting range.');
-  }
-  return Number(micros);
+  return convertUsd(value, rounding, {
+    invalid: 'Claude USD budget must be a finite, non-negative number.',
+    decimal: 'Claude USD budget could not be represented as a decimal amount.',
+    range: 'Claude USD amount exceeds EvoFence safe accounting range.',
+  });
 }
 
 export function formatUsdBudget(value: number): string {

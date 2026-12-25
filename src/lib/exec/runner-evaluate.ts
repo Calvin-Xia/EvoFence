@@ -14,13 +14,12 @@ import { collectEvidence } from '../evidence.js';
 import { assessRisk } from '../policy.js';
 import { decisionForCandidateCheck, evaluateEvidenceGate, verdictForEvidence } from '../gate/index.js';
 import { changedPaths, changedPathsBetween, commitCandidate, diffHash, pinGeneration } from '../git.js';
-import { checkFinalCandidate, checkTaskFile } from './runner-candidate.js';
+import { checkFinalCandidate, checkTaskFile, cleanupCandidate, type FileCheckResult } from './runner-candidate.js';
 import { helperPath, verifyPolicyHashes } from './runner-events.js';
-import { evaluateRunBudget } from './runner-budgeted.js';
+import { failureLimitReached } from './runner-budgeted.js';
 import { publicFailurePacket } from './runner-task.js';
-import { removeCandidate } from './runner-candidate.js';
 import type { CandidateStage, RunContext } from './runner-context.js';
-import type { CandidateCheckCode, EvidenceBundle } from '../../types/index.js';
+import type { CandidateCheckCode, EvidenceBundle, JsonValue } from '../../types/index.js';
 
 function syntheticBaselineBundle(ctx: RunContext, baselineScore: number | null): EvidenceBundle {
   return {
@@ -59,30 +58,24 @@ export async function evaluateCandidate(ctx: RunContext, stage: CandidateStage):
   const { state, outcome } = ctx;
   const { iteration, parentSha, iterationId, proposal, proposalDigest, claims } = stage;
   const worktree = state.worktree as string;
-  const countsReached = () => {
-    const budget = evaluateRunBudget(ctx);
-    return budget.reason === 'MAX_FAILED_CANDIDATES' || budget.reason === 'MAX_CONSECUTIVE_NO_IMPROVEMENT';
-  };
-  const cleanup = async () => {
-    await removeCandidate(ctx.root, worktree, ctx.runTempRoot);
-    state.worktree = null;
-  };
 
-  let actualPaths = (await changedPaths(worktree, parentSha)).filter((filename) => !helperPath(filename));
-  const diffCheck = checkTaskFile(ctx.contract, actualPaths, proposal, claims);
-  if (!diffCheck.accepted) {
-    const decision = decisionForCandidateCheck((diffCheck.code ?? 'NO_CHANGE') as CandidateCheckCode);
-    const failure: any = { ...diffCheck };
-    ctx.ledger.append('gate.decision', ctx.runId, { iteration, decision, failure });
+  async function rejectFiles(check: FileCheckResult, baseSha?: string): Promise<boolean> {
+    const decision = decisionForCandidateCheck((check.code ?? 'NO_CHANGE') as CandidateCheckCode);
+    const failure = { ...check } as Record<string, JsonValue>;
+    ctx.ledger.append('gate.decision', ctx.runId, { iteration, decision, failure,
+      ...(baseSha === undefined ? {} : { base_sha: baseSha }) });
     outcome.iterations.push({ iteration, decision, failure });
     if (decision === 'ESCALATE' || decision === 'QUARANTINE') outcome.status = decision;
     state.failureCount += 1;
     state.noImprovementCount += 1;
     outcome.previous_failure_packet = publicFailurePacket(decision, failure);
-    await cleanup();
-    if (decision === 'ESCALATE' || decision === 'QUARANTINE' || countsReached()) return true;
-    return false;
+    await cleanupCandidate(ctx, worktree);
+    return decision === 'ESCALATE' || decision === 'QUARANTINE' || failureLimitReached(ctx);
   }
+
+  let actualPaths = (await changedPaths(worktree, parentSha)).filter((filename) => !helperPath(filename));
+  const diffCheck = checkTaskFile(ctx.contract, actualPaths, proposal, claims);
+  if (!diffCheck.accepted) return rejectFiles(diffCheck);
 
   const candidateDiffBeforeEvidence = await diffHash(worktree, parentSha);
   const candidateEvidence: any = await collectEvidence({ root: worktree, artifactRoot: path.join(ctx.root, '.evofence'), contract: ctx.contract, holdout: ctx.holdout as any, runId: ctx.runId, iteration, deadlineAt: ctx.deadlineAt, phase: 'candidate', onProgress: ctx.onProgress as any });
@@ -92,19 +85,7 @@ export async function evaluateCandidate(ctx: RunContext, stage: CandidateStage):
   actualPaths = (await changedPaths(worktree, parentSha)).filter((filename) => !helperPath(filename));
   const candidateDiffAfterEvidence = await diffHash(worktree, parentSha);
   const finalFileCheck = checkFinalCandidate(ctx.contract, actualPaths, proposal, claims, candidateDiffBeforeEvidence, candidateDiffAfterEvidence);
-  if (!finalFileCheck.accepted) {
-    const decision = decisionForCandidateCheck((finalFileCheck.code ?? 'NO_CHANGE') as CandidateCheckCode);
-    const failure: any = { ...finalFileCheck };
-    ctx.ledger.append('gate.decision', ctx.runId, { iteration, decision, failure, base_sha: parentSha });
-    outcome.iterations.push({ iteration, decision, failure });
-    if (decision === 'ESCALATE' || decision === 'QUARANTINE') outcome.status = decision;
-    state.failureCount += 1;
-    state.noImprovementCount += 1;
-    outcome.previous_failure_packet = publicFailurePacket(decision, failure);
-    await cleanup();
-    if (decision === 'ESCALATE' || decision === 'QUARANTINE' || countsReached()) return true;
-    return false;
-  }
+  if (!finalFileCheck.accepted) return rejectFiles(finalFileCheck, parentSha);
 
   const risk: any = assessRisk(actualPaths, proposal, ctx.contract);
   const baselineBundle = state.baselineEvidence ?? syntheticBaselineBundle(ctx, state.baselineScore);
@@ -137,8 +118,8 @@ export async function evaluateCandidate(ctx: RunContext, stage: CandidateStage):
     state.failureCount += 1;
     state.noImprovementCount += 1;
     outcome.previous_failure_packet = publicFailurePacket(gateResult.decision, gateResult);
-    await cleanup();
-    if (outcome.status === 'ESCALATE' || outcome.status === 'QUARANTINE' || countsReached()) return true;
+    await cleanupCandidate(ctx, worktree);
+    if (outcome.status === 'ESCALATE' || outcome.status === 'QUARANTINE' || failureLimitReached(ctx)) return true;
     return false;
   }
 
@@ -152,7 +133,7 @@ export async function evaluateCandidate(ctx: RunContext, stage: CandidateStage):
     outcome.iterations.push({ iteration, decision: 'QUARANTINE', failure });
     outcome.status = 'QUARANTINE';
     outcome.previous_failure_packet = publicFailurePacket('QUARANTINE', failure);
-    await cleanup();
+    await cleanupCandidate(ctx, worktree);
     return true;
   }
 
@@ -171,7 +152,7 @@ export async function evaluateCandidate(ctx: RunContext, stage: CandidateStage):
     outcome.iterations.push({ iteration, decision: 'QUARANTINE', failure });
     outcome.status = 'QUARANTINE';
     outcome.previous_failure_packet = publicFailurePacket('QUARANTINE', failure);
-    await cleanup();
+    await cleanupCandidate(ctx, worktree);
     return true;
   }
 
@@ -190,6 +171,6 @@ export async function evaluateCandidate(ctx: RunContext, stage: CandidateStage):
   outcome.iterations.push({ iteration, decision: 'ACCEPT', ...record } as any);
   outcome.active_generation = state.activeGeneration;
   ctx.onProgress({ type: 'candidate.accepted', iteration, generation_id: generationId, sha: acceptedSha, improvement });
-  await cleanup();
+  await cleanupCandidate(ctx, worktree);
   return false;
 }

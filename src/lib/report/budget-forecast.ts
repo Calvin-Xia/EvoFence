@@ -47,14 +47,6 @@ function usdLimit(payload: Record<string, JsonValue>): number | null {
   return numberValue(snapshotBudgets(payload).max_usd);
 }
 
-function tokenUsage(payload: Record<string, JsonValue>): number | null {
-  return integerValue(payload.token_usage_total) ?? integerValue(payload.observed_total);
-}
-
-function usdUsage(payload: Record<string, JsonValue>): number | null {
-  return numberValue(payload.cost_estimate_total_usd) ?? numberValue(payload.observed_total_usd);
-}
-
 function runFor(runs: Map<string, MutableRun>, event: LedgerEvent): MutableRun | null {
   if (event.run_id === null) return null;
   const existing = runs.get(event.run_id);
@@ -100,15 +92,13 @@ function applyEvent(runs: Map<string, MutableRun>, event: LedgerEvent): void {
     || ((event.event_type === 'budget.exhausted' || event.event_type === 'budget.termination_failed') && payload.metric !== 'estimated_usd');
   if (tokenBudgetEvent) {
     if (run.tokens_limit === null) run.tokens_limit = integerValue(payload.limit);
-    if (!run.terminal) run.tokens_used = tokenUsage(payload) ?? run.tokens_used;
     return;
   }
   const usdBudgetEvent = event.event_type === 'budget.usd.observed'
     || event.event_type === 'budget.cost_usage_unavailable'
     || ((event.event_type === 'budget.exhausted' || event.event_type === 'budget.termination_failed') && payload.metric === 'estimated_usd');
   if (usdBudgetEvent) {
-    if (run.usd_limit === null) run.usd_limit = usdLimit(payload);
-    if (!run.terminal) run.usd_used = usdUsage(payload) ?? run.usd_used;
+    if (run.usd_limit === null) run.usd_limit = numberValue(payload.limit_usd) ?? usdLimit(payload);
     return;
   }
 
@@ -121,8 +111,6 @@ function applyEvent(runs: Map<string, MutableRun>, event: LedgerEvent): void {
   if (run.iteration_limit === null) run.iteration_limit = iterationLimit(payload);
   if (run.tokens_limit === null) run.tokens_limit = tokenLimit(payload);
   if (run.usd_limit === null) run.usd_limit = usdLimit(payload);
-  run.tokens_used = tokenUsage(payload);
-  run.usd_used = usdUsage(payload);
 }
 
 function ratio(used: number | null, limit: number | null): number | null {
@@ -159,11 +147,31 @@ function displayRatio(value: number | null): string {
   return value === null ? 'n/a' : `${(value * 100).toFixed(2)}%`;
 }
 
+interface ForecastFilter {
+  adapter?: string;
+  last?: number;
+}
+
+/** Select whole runs from the verified snapshot. Run IDs and timestamps need not be chronological. */
+function selectRuns(events: LedgerEvent[], { adapter, last }: ForecastFilter): LedgerEvent[] {
+  if (adapter === undefined && last === undefined) return events;
+  const ids = new Set<string>();
+  for (let i = events.length - 1; i >= 0; i--) {
+    const event = events[i];
+    if (event.event_type !== 'run.started' || event.run_id === null) continue;
+    if (adapter !== undefined && payloadObject(event.payload)?.adapter !== adapter) continue;
+    ids.add(event.run_id);
+    if (ids.size === last) break;
+  }
+  return events.filter(event => event.run_id !== null && ids.has(event.run_id));
+}
+
 /** Build a stable forecast. Ledger events are reduced first, then all output rows are sorted. */
-export function buildBudgetForecast(snapshot: LedgerSnapshot): BudgetForecastView {
+export function buildBudgetForecast(snapshot: LedgerSnapshot, filter: ForecastFilter = {}): BudgetForecastView {
+  const events = selectRuns(snapshot.events, filter);
   const runsById = new Map<string, MutableRun>();
-  for (const event of snapshot.events) applyEvent(runsById, event);
-  const totalsByRun = buildBudgetTotalsByRun(snapshot.events);
+  for (const event of events) applyEvent(runsById, event);
+  const totalsByRun = buildBudgetTotalsByRun(events);
   const reducedRuns = [...runsById.values()]
     .map((run) => {
       const totals = totalsByRun.get(run.run_id);
@@ -185,7 +193,7 @@ export function buildBudgetForecast(snapshot: LedgerSnapshot): BudgetForecastVie
     ? completed.reduce((total, run) => total + (run.iteration_limit as number), 0)
     : null;
   const historicalMeanRounds = completed.length
-    ? completed.reduce((total, run) => total + run.iterations, 0) / completed.length
+    ? roundsUsed / completed.length
     : null;
   return {
     schema_version: 1,

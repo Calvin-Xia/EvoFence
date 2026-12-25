@@ -7,31 +7,13 @@
  */
 import { createRequire } from 'node:module';
 
-export interface SqliteOpenOptions {
-  readonly readonly?: boolean;
-  readonly fileMustExist?: boolean;
-  readonly timeout?: number;
-}
+import type { SqliteDatabase as Database, SqliteOpenOptions as OpenOptions, SqliteRunResult as RunResult } from '../types/sqlite.js';
+export type { SqliteStatement } from '../types/sqlite.js';
+export type SqliteOpenOptions = Readonly<OpenOptions>;
+export type SqliteRunResult = Readonly<RunResult>;
 
-export interface SqliteRunResult {
-  readonly changes: number;
-  readonly lastInsertRowid: number | bigint;
-}
-
-export interface SqliteStatement<Row = unknown> {
-  run(...params: unknown[]): SqliteRunResult;
-  get(...params: unknown[]): Row | undefined;
-  all(...params: unknown[]): Row[];
-}
-
-export interface SqliteDatabase {
-  prepare<Row = unknown>(source: string): SqliteStatement<Row>;
-  exec(source: string): unknown;
-  pragma(source: string): unknown;
-  transaction<Args extends unknown[], Result>(fn: (...args: Args) => Result): (...args: Args) => Result;
+export interface SqliteDatabase extends Database {
   readonly inTransaction: boolean;
-  readonly open: boolean;
-  close(): unknown;
 }
 
 type SqliteFactory = new (filename: string, options?: SqliteOpenOptions) => SqliteDatabase;

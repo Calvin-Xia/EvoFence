@@ -247,22 +247,7 @@ export function summarizePiToolStrategyTelemetry(
   { phase, maxBytes = MAX_TELEMETRY_BYTES }: PiToolStrategyTelemetryOptions = {},
 ): PiToolStrategySummary {
   const stage = normalizePhase(phase);
-  const summary: PiToolStrategySummary = {
-    schema_version: PI_TOOL_STRATEGY_VERSION,
-    status: 'unavailable',
-    phase: stage,
-    initial_tool_order: null,
-    final_tool_order: null,
-    tool_order_updates: 0,
-    tool_calls: 0,
-    tool_results: 0,
-    tool_errors: 0,
-    repeated_call_blocks: 0,
-    controller_errors: 0,
-    telemetry_truncated: false,
-    agent_finished: false,
-    tools: [],
-  };
+  const summary = unavailablePiToolStrategy(stage);
   if (typeof text !== 'string' || Buffer.byteLength(text, 'utf8') > maxBytes) {
     summary.telemetry_truncated = typeof text === 'string';
     return summary;

@@ -20,8 +20,6 @@ import type {
   CreateSessionInput,
   DispatchInput,
   Effect,
-  EventDraft,
-  EventPayload,
   EventStore,
   ExportedSession,
   JournalProjection,
@@ -37,21 +35,7 @@ import { intendedIds, projectOutbox, reconcileIds } from '../kernel/store/outbox
 import { emptyReplayState, replay } from '../kernel/store/projection.js';
 import { commitBatch, newSessionRecord, type SessionRecord } from './store-session.js';
 import { reviveSession } from './store-recovery.js';
-
-/** A fully-populated `EventPayload`; omitted members are the explicit nulls/empties the schema requires. */
-function payloadOf(overrides: Partial<EventPayload>): EventPayload {
-  return {
-    binding: null,
-    objectRef: null,
-    before: null,
-    after: null,
-    effectId: null,
-    decisionId: null,
-    changedIds: [],
-    error: null,
-    ...overrides,
-  };
-}
+import { applyReceipt, dispatchEffect } from './store-delivery.js';
 
 export interface MemoryEventStore extends EventStore {
   restoreSession(exported: ExportedSession): StoreResult<SessionHandle>;
@@ -78,75 +62,9 @@ export function createMemoryEventStore(options: { readonly digest: DigestPort })
   const project = (session: SessionRecord): StoreResult<OutboxProjection> =>
     projectOutbox(session.events, session.effects, session.receipts);
 
-  const applyReceiptTo = (session: SessionRecord, input: ReceiptInput): StoreResult<ReceiptOutcome> => {
-    const { receipt } = input;
-    const effect = session.effects.get(receipt.effectId);
-    if (effect === undefined) return storeFail('EFK_SCHEMA_INVALID', `receipt references unknown effect ${receipt.effectId}`, [receipt.effectId]);
-    if (input.objectRef.id !== receipt.receiptId) {
-      return storeFail('EFK_ARTIFACT_BINDING_MISMATCH', `objectRef ${input.objectRef.id} does not carry receipt ${receipt.receiptId}`, [receipt.receiptId]);
-    }
-    const existing = session.receipts.get(receipt.receiptId);
-    if (existing !== undefined) {
-      if (canonical(existing) !== canonical(receipt)) {
-        return storeFail('EFK_IDEMPOTENCY_COLLISION', `receipt ${receipt.receiptId} is already committed with different content`, [receipt.receiptId]);
-      }
-      return storeOk({ disposition: 'duplicate', revision: session.revision, effectId: receipt.effectId, receiptId: receipt.receiptId });
-    }
-    const projection = project(session);
-    if (!projection.ok) return projection;
-    const entry = projection.value.entries.find((candidate) => candidate.effectId === receipt.effectId);
-    if (entry === undefined) return storeFail('EFK_SCHEMA_INVALID', `receipt references unknown effect ${receipt.effectId}`, [receipt.effectId]);
-    if (entry.state !== 'dispatched' && entry.state !== 'unknown') {
-      return storeFail('EFK_CLAIM_CONFLICT', `effect ${receipt.effectId} is ${entry.state}; a receipt requires a dispatched effect`, [receipt.effectId]);
-    }
-    const stale = receipt.binding.epoch !== input.epoch || canonical(receipt.binding) !== canonical(effect.binding);
-    if (receipt.status !== 'unknown' && receipt.observability.length === 0) {
-      return storeFail('EFK_EFFECT_UNKNOWN', `receipt ${receipt.receiptId} claims ${receipt.status} for effect ${receipt.effectId} without observability`, [receipt.effectId]);
-    }
-    const draft: EventDraft = {
-      protocol: session.protocol,
-      eventId: receipt.receiptId,
-      sessionId: session.sessionId,
-      epoch: input.epoch,
-      causedBy: receipt.receiptId,
-      type: stale ? 'receipt.archived' : 'receipt.applied',
-      payload: payloadOf({ binding: effect.binding, objectRef: input.objectRef, effectId: receipt.effectId, changedIds: [receipt.effectId] }),
-      visibility: 'internal',
-    };
-    const committed = commitBatch(digest, session, `receipt:${receipt.receiptId}`, input.expectedRevision, input.epoch, [draft], [], [receipt]);
-    if (!committed.ok) return committed;
-    return storeOk({
-      disposition: stale ? 'archived' : 'applied',
-      revision: committed.value.revision,
-      effectId: receipt.effectId,
-      receiptId: receipt.receiptId,
-    });
-  };
-
-  const dispatchTo = (session: SessionRecord, input: DispatchInput): StoreResult<AppendOutcome> => {
-    const projection = project(session);
-    if (!projection.ok) return projection;
-    const entry = projection.value.entries.find((candidate) => candidate.effectId === input.effectId);
-    if (entry === undefined) return storeFail('EFK_SCHEMA_INVALID', `unknown effect ${input.effectId}`, [input.effectId]);
-    if (entry.state !== 'intended') {
-      return storeFail('EFK_CLAIM_CONFLICT', `effect ${input.effectId} is ${entry.state}; only an intended effect is dispatchable`, [input.effectId]);
-    }
-    const effect = session.effects.get(input.effectId) as Effect;
-    if (effect.binding.epoch !== session.epoch) {
-      return storeFail('EFK_LEASE_STALE', `effect ${input.effectId} was intended at epoch ${effect.binding.epoch}, session is at ${session.epoch}`, [input.effectId]);
-    }
-    const draft: EventDraft = {
-      protocol: session.protocol,
-      eventId: input.claimId,
-      sessionId: session.sessionId,
-      epoch: input.epoch,
-      causedBy: input.claimId,
-      type: 'effect.dispatched',
-      payload: payloadOf({ binding: effect.binding, effectId: input.effectId, changedIds: [input.effectId] }),
-      visibility: 'internal',
-    };
-    return commitBatch(digest, session, `dispatch:${input.claimId}`, input.expectedRevision, input.epoch, [draft], [], []);
-  };
+  const commit = commitBatch.bind(null, digest);
+  const applyReceiptTo = (session: SessionRecord, input: ReceiptInput) =>
+    applyReceipt(session, input, false, project, commit);
 
   const reconcileTo = (session: SessionRecord, input: ReceiptInput): StoreResult<ReceiptOutcome> => {
     const { receipt } = input;
@@ -163,7 +81,7 @@ export function createMemoryEventStore(options: { readonly digest: DigestPort })
     if (entry.state !== 'dispatched' && entry.state !== 'unknown') {
       return storeFail('EFK_CLAIM_CONFLICT', `effect ${receipt.effectId} is ${entry.state}; there is nothing to reconcile`, [receipt.effectId]);
     }
-    return applyReceiptTo(session, input);
+    return applyReceipt(session, input, true, () => projection, commit);
   };
 
   return {
@@ -265,7 +183,7 @@ export function createMemoryEventStore(options: { readonly digest: DigestPort })
     dispatchEffect(sessionId: string, input: DispatchInput): StoreResult<AppendOutcome> {
       const found = requireSession(sessionId);
       if (!found.ok) return found;
-      return dispatchTo(found.value, input);
+      return dispatchEffect(found.value, input, project, commit);
     },
 
     applyReceipt(sessionId: string, input: ReceiptInput): StoreResult<ReceiptOutcome> {

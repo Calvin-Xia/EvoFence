@@ -17,31 +17,23 @@ import { evaluateCapabilityGate, evaluateIsolationGate } from '../gate/index.js'
 import { changedPaths, createWorktree, restoreWorktreeMetadata, worktreeMetadataSnapshot } from '../git.js';
 import { helperPath, verifyPolicyHashes } from './runner-events.js';
 import { publicFailurePacket, taskContents } from './runner-task.js';
-import { removeCandidate } from './runner-candidate.js';
-import { evaluateRunBudget, runBudgetedAdapter } from './runner-budgeted.js';
+import { cleanupCandidate } from './runner-candidate.js';
+import { failureLimitReached, runBudgetedAdapter } from './runner-budgeted.js';
 import { evaluateCandidate } from './runner-evaluate.js';
 import type { RunContext } from './runner-context.js';
 import type { Claims, Proposal } from '../../types/index.js';
 
 export async function runIteration(ctx: RunContext, iteration: number): Promise<boolean> {
   const { state, outcome } = ctx;
-  const countsReached = () => {
-    const budget = evaluateRunBudget(ctx);
-    return budget.reason === 'MAX_FAILED_CANDIDATES' || budget.reason === 'MAX_CONSECUTIVE_NO_IMPROVEMENT';
-  };
-  const cleanup = async () => {
-    await removeCandidate(ctx.root, worktree, ctx.runTempRoot);
-    state.worktree = null;
-  };
   /** Shared tail of the five plain-REJECT paths (identical in 0.3.0). */
-  const rejectCandidate = async (kind: string, payload: any, failure: any): Promise<boolean> => {
-    ctx.ledger.append(kind, ctx.runId, payload);
+  const rejectCandidate = async (payload: any, failure: any): Promise<boolean> => {
+    ctx.ledger.append('candidate.rejected', ctx.runId, payload);
     outcome.iterations.push({ iteration, decision: 'REJECT', failure });
     state.failureCount += 1;
     state.noImprovementCount += 1;
     outcome.previous_failure_packet = publicFailurePacket('REJECT', failure);
-    await cleanup();
-    return countsReached();
+    await cleanupCandidate(ctx, worktree);
+    return failureLimitReached(ctx);
   };
 
   const iterationId = `${ctx.runId}-i${String(iteration).padStart(2, '0')}`;
@@ -50,6 +42,33 @@ export async function runIteration(ctx: RunContext, iteration: number): Promise<
   state.worktree = worktree;
   await createWorktree(ctx.root, parentSha, worktree);
   const gitMetadata = await worktreeMetadataSnapshot(worktree);
+  // Both adapter phases must recheck metadata and policy before reading their outputs.
+  async function quarantineIfChanged(phase: 'PROPOSAL' | 'RUN'): Promise<boolean> {
+    const isolation = evaluateIsolationGate({
+      expected_metadata: gitMetadata,
+      observed_metadata: await worktreeMetadataSnapshot(worktree),
+      holdout_ignored: undefined,
+      unisolated_agent_accepted: ctx.allowUnisolatedAgent,
+      readable_holdout_accepted: true,
+      adapter_requires_sandbox: false,
+    });
+    let reason: string;
+    if (!isolation.isolated || isolation.metadata_restored) {
+      await restoreWorktreeMetadata(worktree, gitMetadata);
+      reason = 'WORKTREE_METADATA_CHANGED';
+    } else {
+      const policy = await verifyPolicyHashes(ctx, phase);
+      if (!policy.drifted && policy.passed) return false;
+      reason = policy.reason ?? 'POLICY_CHANGED_DURING_' + phase;
+    }
+    const failure = { reason };
+    ctx.ledger.append('gate.decision', ctx.runId, { iteration, decision: 'QUARANTINE', failure });
+    outcome.iterations.push({ iteration, decision: 'QUARANTINE', failure });
+    outcome.status = 'QUARANTINE';
+    await cleanupCandidate(ctx, worktree);
+    return true;
+  }
+
   const artifactDirectory = path.join(worktree, '.evofence-out');
   await mkdir(artifactDirectory, { recursive: false });
   const taskFile = path.join(worktree, '.evofence-task.md');
@@ -59,37 +78,11 @@ export async function runIteration(ctx: RunContext, iteration: number): Promise<
 
   ctx.onProgress({ type: 'candidate.proposal.start', iteration, adapter: ctx.adapter });
   const proposalResult = await runBudgetedAdapter(ctx, { iteration, phase: 'proposal', worktree, timeoutMs: Math.max(1, ctx.deadlineAt - Date.now()), contract: ctx.contract, allowUnisolatedAgent: ctx.allowUnisolatedAgent });
-  const proposalIso = evaluateIsolationGate({
-    expected_metadata: gitMetadata,
-    observed_metadata: await worktreeMetadataSnapshot(worktree),
-    holdout_ignored: undefined,
-    unisolated_agent_accepted: ctx.allowUnisolatedAgent,
-    readable_holdout_accepted: true,
-    adapter_requires_sandbox: false,
-  });
-  if (!proposalIso.isolated || proposalIso.metadata_restored) {
-    await restoreWorktreeMetadata(worktree, gitMetadata);
-    const failure = { reason: 'WORKTREE_METADATA_CHANGED' };
-    ctx.ledger.append('gate.decision', ctx.runId, { iteration, decision: 'QUARANTINE', failure });
-    outcome.iterations.push({ iteration, decision: 'QUARANTINE', failure });
-    outcome.status = 'QUARANTINE';
-    await cleanup();
-    return true;
-  }
-  const proposalPolicyGate = await verifyPolicyHashes(ctx, 'PROPOSAL');
-  if (proposalPolicyGate.drifted || !proposalPolicyGate.passed) {
-    const failure = { reason: proposalPolicyGate.reason ?? 'POLICY_CHANGED_DURING_PROPOSAL' };
-    ctx.ledger.append('gate.decision', ctx.runId, { iteration, decision: 'QUARANTINE', failure });
-    outcome.iterations.push({ iteration, decision: 'QUARANTINE', failure });
-    outcome.status = 'QUARANTINE';
-    await cleanup();
-    return true;
-  }
+  if (await quarantineIfChanged('PROPOSAL')) return true;
   const phaseOnePaths = (await changedPaths(worktree, parentSha)).filter((filename) => !helperPath(filename));
   if (proposalResult.code !== 0 || proposalResult.timed_out || phaseOnePaths.length) {
     const failure = { reason: proposalResult.timed_out ? 'AGENT_TIMEOUT' : proposalResult.code !== 0 ? 'AGENT_CRASH' : 'PREMATURE_PROJECT_CHANGE', paths: phaseOnePaths };
-    if (await rejectCandidate('candidate.rejected', { iteration, base_sha: parentSha, failure }, failure)) return true;
-    return false;
+    return rejectCandidate({ iteration, base_sha: parentSha, failure }, failure);
   }
 
   const proposalFile = path.join(artifactDirectory, 'proposal.json');
@@ -99,16 +92,14 @@ export async function runIteration(ctx: RunContext, iteration: number): Promise<
     invariant(proposal.iteration === iteration && proposal.base_sha === parentSha, 'STALE_PROPOSAL', 'proposal iteration/base_sha does not match the current candidate.');
   } catch (error) {
     const failure = { reason: (error as any).code ?? 'INVALID_PROPOSAL', message: (error as Error).message };
-    if (await rejectCandidate('candidate.rejected', { iteration, base_sha: parentSha, failure }, failure)) return true;
-    return false;
+    return rejectCandidate({ iteration, base_sha: parentSha, failure }, failure);
   }
 
   const proposalDigest = sha256(stableStringify(proposal));
   const expectedDirection = ctx.contract.objective.direction === 'maximize' ? 'increase' : 'decrease';
   if (proposal.expected_effect.primary_metric !== ctx.contract.objective.name || proposal.expected_effect.direction !== expectedDirection) {
     const failure = { reason: 'PROPOSAL_OBJECTIVE_MISMATCH', expected_metric: ctx.contract.objective.name, expected_direction: expectedDirection };
-    if (await rejectCandidate('candidate.rejected', { iteration, base_sha: parentSha, failure, proposal_sha256: proposalDigest }, failure)) return true;
-    return false;
+    return rejectCandidate({ iteration, base_sha: parentSha, failure, proposal_sha256: proposalDigest }, failure);
   }
   ctx.ledger.append('proposal.created', ctx.runId, { proposal_id: `${ctx.runId}-i${iteration}`, iteration, base_sha: parentSha, proposal_sha256: proposalDigest, proposal, hypothesis: proposal.hypothesis, changed_surface: proposal.changed_surface, requested_capabilities: proposal.requested_capabilities });
   const capabilityReview = evaluateCapabilityGate({ proposal, contract: ctx.contract });
@@ -116,7 +107,7 @@ export async function runIteration(ctx: RunContext, iteration: number): Promise<
     ctx.ledger.append('capability.denied', ctx.runId, { iteration, requests: capabilityReview.requests });
     ctx.ledger.append('gate.decision', ctx.runId, { iteration, decision: 'ESCALATE', reason: 'CAPABILITY_DENIED' });
     outcome.iterations.push({ iteration, decision: 'ESCALATE', reason: 'CAPABILITY_DENIED', requests: capabilityReview.requests });
-    await cleanup();
+    await cleanupCandidate(ctx, worktree);
     outcome.status = 'ESCALATE';
     return true;
   }
@@ -128,33 +119,7 @@ export async function runIteration(ctx: RunContext, iteration: number): Promise<
   ctx.ledger.append('prompt.prepared', ctx.runId, { iteration, phase: 'implementation', task_sha256: sha256(implementationTask) });
   ctx.onProgress({ type: 'candidate.implementation.start', iteration, adapter: ctx.adapter });
   const implementationResult = await runBudgetedAdapter(ctx, { iteration, phase: 'implementation', worktree, timeoutMs: Math.max(1, ctx.deadlineAt - Date.now()), contract: ctx.contract, allowUnisolatedAgent: ctx.allowUnisolatedAgent });
-  const runIso = evaluateIsolationGate({
-    expected_metadata: gitMetadata,
-    observed_metadata: await worktreeMetadataSnapshot(worktree),
-    holdout_ignored: undefined,
-    unisolated_agent_accepted: ctx.allowUnisolatedAgent,
-    readable_holdout_accepted: true,
-    adapter_requires_sandbox: false,
-  });
-  if (!runIso.isolated || runIso.metadata_restored) {
-    await restoreWorktreeMetadata(worktree, gitMetadata);
-    const failure = { reason: 'WORKTREE_METADATA_CHANGED' };
-    ctx.ledger.append('gate.decision', ctx.runId, { iteration, decision: 'QUARANTINE', failure });
-    outcome.iterations.push({ iteration, decision: 'QUARANTINE', failure });
-    outcome.status = 'QUARANTINE';
-    await cleanup();
-    return true;
-  }
-
-  const runPolicyGate = await verifyPolicyHashes(ctx, 'RUN');
-  if (runPolicyGate.drifted || !runPolicyGate.passed) {
-    const failure = { reason: runPolicyGate.reason ?? 'POLICY_CHANGED_DURING_RUN' };
-    ctx.ledger.append('gate.decision', ctx.runId, { iteration, decision: 'QUARANTINE', failure });
-    outcome.iterations.push({ iteration, decision: 'QUARANTINE', failure });
-    outcome.status = 'QUARANTINE';
-    await cleanup();
-    return true;
-  }
+  if (await quarantineIfChanged('RUN')) return true;
 
   let claims: Claims;
   try {
@@ -163,16 +128,14 @@ export async function runIteration(ctx: RunContext, iteration: number): Promise<
     invariant(sha256(stableStringify(finalProposal)) === proposalDigest, 'PROPOSAL_TAMPERING', 'The proposal changed after implementation began.');
   } catch (error) {
     const failure = { reason: (error as any).code ?? 'INVALID_CLAIMS', message: (error as Error).message };
-    if (await rejectCandidate('candidate.rejected', { iteration, base_sha: parentSha, failure }, failure)) return true;
-    return false;
+    return rejectCandidate({ iteration, base_sha: parentSha, failure }, failure);
   }
 
   ctx.ledger.append('claims.created', ctx.runId, { iteration, claims_sha256: sha256(stableStringify(claims)), claims });
 
   if (implementationResult.code !== 0 || implementationResult.timed_out) {
     const failure = { reason: implementationResult.timed_out ? 'AGENT_TIMEOUT' : 'AGENT_CRASH', exit_code: implementationResult.code };
-    if (await rejectCandidate('candidate.rejected', { iteration, base_sha: parentSha, failure }, failure)) return true;
-    return false;
+    return rejectCandidate({ iteration, base_sha: parentSha, failure }, failure);
   }
 
   if (claims.status !== 'CANDIDATE_READY') {
@@ -184,8 +147,8 @@ export async function runIteration(ctx: RunContext, iteration: number): Promise<
     state.failureCount += 1;
     state.noImprovementCount += 1;
     outcome.previous_failure_packet = publicFailurePacket(decision, failure);
-    await cleanup();
-    if (outcome.status === 'QUARANTINE' || countsReached()) return true;
+    await cleanupCandidate(ctx, worktree);
+    if (outcome.status === 'QUARANTINE' || failureLimitReached(ctx)) return true;
     return false;
   }
 

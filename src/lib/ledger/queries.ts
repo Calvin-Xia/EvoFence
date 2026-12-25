@@ -41,6 +41,10 @@ export function listEvents(db: SqliteDatabase, runId: string | null = null): Led
   const rows = runId
     ? db.prepare<LedgerEventRecord>('SELECT * FROM events WHERE run_id = ? ORDER BY seq').all(runId)
     : listEventRecords(db);
+  return parseEvents(rows);
+}
+
+export function parseEvents(rows: LedgerEventRecord[]): LedgerEvent[] {
   return rows.map((row) => ({ ...row, payload: JSON.parse(row.payload_json) }));
 }
 

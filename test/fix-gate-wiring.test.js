@@ -142,8 +142,7 @@ test('the money/budget primitives are declared once: exec/budget re-exports gate
   assert.equal(execBudget.parseNumericBudget(undefined, 20, '--iterations'), 20);
   assert.throws(() => execBudget.parseNumericBudget(21, 20, '--iterations'), { code: 'BUDGET_ABOVE_POLICY' });
 
-  // The remaining copy (`exec/adapter-args.ts`) is deliberately different: identical numbers,
-  // Claude-specific message text that the adapter contract depends on.
+  // The Claude adapter keeps its own diagnostics while sharing decimal conversion.
   assert.equal(adapterArgs.usdToMicros(1.2345675), execBudget.usdToMicros(1.2345675));
   assert.throws(() => adapterArgs.usdToMicros(-1), /Claude USD budget must be a finite, non-negative number/);
   assert.throws(() => execBudget.usdToMicros(-1), /USD amounts must be finite and non-negative/);

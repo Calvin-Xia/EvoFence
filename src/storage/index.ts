@@ -14,36 +14,4 @@ export {
   createSqliteArtifactStore, createSqliteSnapshotStore, createSqliteStorage,
   type SqliteArtifactStore, type SqliteSnapshotStore, type SqliteStorage,
 } from './sqlite-stores.js';
-export { intendedIds, projectOutbox, reconcileIds } from '../kernel/store/outbox.js';
-export { replay, verifyProjection, emptyReplayState } from '../kernel/store/projection.js';
-export { canonical, identityDigest, type DigestPort } from '../kernel/store/identity.js';
-export { storeFail, storeOk, type StoreErr, type StoreOk, type StoreResult } from '../kernel/store/contracts.js';
-export type {
-  AppendOutcome,
-  AppendRequest,
-  ArtifactRef,
-  ArtifactStore,
-  CreateSessionInput,
-  DispatchClaim,
-  DispatchInput,
-  DispatchMode,
-  Effect,
-  Event,
-  EventDraft,
-  EventStore,
-  ExportedSession,
-  JournalProjection,
-  NodeStateEntry,
-  OutboxEntryProjection,
-  OutboxProjection,
-  ProtocolEnvelope,
-  Receipt,
-  ReceiptInput,
-  ReceiptOutcome,
-  Recovery,
-  ReplayState,
-  SessionHandle,
-  SnapshotInput,
-  SnapshotStore,
-  StoredSnapshot,
-} from '../kernel/store/contracts.js';
+export * from '../kernel/store/index.js';

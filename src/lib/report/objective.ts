@@ -1,8 +1,7 @@
 /**
  * `report.objective`: per-metric/direction aggregates over the accepted generations.
  *
- * DOMAIN: report views (L2 node `l2_report`). Ported 1:1 from `src/lib/report.js`'s
- * `objectiveSnapshot` / `summarizeObjectiveGroup` / `buildObjective`.
+ * DOMAIN: report views (L2 node `l2_report`). Scores are folded into per-group extrema in generation order.
  *
  * Objective metadata comes from each run's `contract_snapshot`, never from the contract currently
  * on disk: labels and direction are historical facts of the run that produced the score. An
@@ -28,36 +27,27 @@ function objectiveSnapshot(event: LedgerEvent): ObjectiveSnapshot {
   };
 }
 
-function summarizeObjectiveGroup(group: ObjectiveSnapshot & { scores: number[] }): ReportObjectiveGroup {
-  const firstScore = group.scores[0];
-  const bestScore = group.direction === null ? null
-    : group.direction === 'minimize' ? Math.min(...group.scores) : Math.max(...group.scores);
-  return {
-    metric: group.metric,
-    direction: group.direction,
-    first_score: firstScore,
-    best_score: bestScore,
-    delta: bestScore === null ? null
-      : group.direction === 'minimize' ? firstScore - bestScore : bestScore - firstScore,
-  };
-}
-
 export function buildObjective(events: LedgerEvent[], generations: ReportGenerationSummary[]): ReportObjective | null {
   const snapshotByRun = new Map<string, ObjectiveSnapshot>();
   for (const event of events) {
     if (event.event_type === 'run.started' && event.run_id) snapshotByRun.set(event.run_id, objectiveSnapshot(event));
   }
 
-  const groups = new Map<string, ObjectiveSnapshot & { scores: number[] }>();
+  const groups = new Map<string, ReportObjectiveGroup>();
   for (const generation of generations) {
     if (generation.objective_score === null) continue;
     const snapshot = (generation.run_id && snapshotByRun.get(generation.run_id)) || { metric: null, direction: null };
     const key = `${snapshot.metric ?? ''}::${snapshot.direction ?? ''}`;
-    if (!groups.has(key)) groups.set(key, { ...snapshot, scores: [] });
-    groups.get(key)!.scores.push(generation.objective_score);
+    const score = generation.objective_score;
+    const previous = groups.get(key);
+    const first = previous?.first_score ?? score;
+    const best = snapshot.direction === null ? null : snapshot.direction === 'minimize'
+      ? Math.min(previous?.best_score ?? score, score) : Math.max(previous?.best_score ?? score, score);
+    groups.set(key, { ...snapshot, first_score: first, best_score: best,
+      delta: best === null ? null : snapshot.direction === 'minimize' ? first - best : best - first });
   }
 
-  const summaries = [...groups.values()].map(summarizeObjectiveGroup);
+  const summaries = [...groups.values()];
   if (!summaries.length) return null;
   if (summaries.length === 1) return summaries[0];
   // Incompatible objectives (different metrics/directions, or missing snapshots): refuse to

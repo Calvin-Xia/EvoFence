@@ -16,9 +16,7 @@
  * `INVALID_BUDGET` check, and the gate's `unknown` parameter is strictly wider than the old
  * `number` one, so every existing call site still type-checks unchanged.
  *
- * The remaining copy in `src/lib/exec/adapter-args.ts` is deliberately different — its
- * Claude-specific error text is part of the observed contract and its header says so — and is
- * outside this module.
+ * The Claude adapter shares the same arithmetic with its own diagnostics.
  */
 import { EvoFenceError } from './errors.js';
 import { USD_MICROS, parseNumericBudget, usdFromMicros, usdToMicros } from '../gate/budget.js';

@@ -61,7 +61,8 @@ nativeTest('cp2: additive bounded context preserves native model, tools and host
   const f = await fixture({ harness: h }); t.after(() => f.close());
   value(await f.binding.step(h.seed.sessionId));
   assert.equal(f.requests[0].nodeContext, true); assert.equal(f.requests[0].hostContext, true);
-  assert(f.requests[0].tools.includes('evofence_continue'));
+  assert.deepEqual(f.requests[0].tools.filter(name => name.startsWith('evofence_')).sort(),
+    ['evofence_continue', 'evofence_status']);
   const s = value(f.binding.session(h.seed.sessionId));
   const projection = f.ctx.sessionProjections.snapshot(f.handle.agent.session).values.evofenceNative;
   assert.equal(projection.hostSessionId, h.seed.sessionId); assert.equal(projection.requests, 1);
@@ -143,8 +144,12 @@ nativeTest('DoD2: plugin uninstall preserves native loop and tools but denies pe
   assert.equal(value(f.binding.status(f.h.seed.sessionId)).health, 'disposed');
   assert.equal((await f.binding.step(f.h.seed.sessionId)).ok, false);
   await f.ordinary(); assert.equal(f.requests.length, 1); assert.equal(f.handle.agent.status, 'idle');
-  assert(f.ctx.tools.schemas().some(tool => tool.name === 'host_echo'));
-  assert(!f.ctx.tools.schemas().some(tool => tool.name === 'evofence_continue'));
+  assert.equal(f.ctx.sessionProjections.snapshot(f.handle.agent.session).values.evofenceNative, undefined);
+  const tools = typeof f.ctx.tools.getAll === 'function' ? f.ctx.tools.getAll() : f.ctx.tools.schemas();
+  assert(tools.some(tool => tool.name === 'host_echo'));
+  assert(!tools.some(tool => tool.name === 'evofence_continue'));
+  assert(f.requests[0].tools.includes('host_echo'));
+  assert(!f.requests[0].tools.includes('evofence_continue'));
 });
 
 nativeTest('cp3: runtime error is visible, journal is paused, normal followup still works', async t => {

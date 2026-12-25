@@ -194,6 +194,7 @@ evofence rollback <generation-id> --json
 evofence report evolution-report.md
 evofence report evolution-report.json --json
 evofence budget --json
+evofence budget --adapter pi --last 10 --json
 evofence doctor --fix --json
 evofence diff <generation-id> [--json]
 ```
@@ -204,7 +205,9 @@ evofence diff <generation-id> [--json]
 
 ### Read-only budget estimate
 
-`evofence budget [--json]` reads the ledger and reports the used share of configured budget thresholds, plus an estimate of remaining rounds based on the historical mean usage of completed runs/rounds. This is a reproducible historical-mean estimate, not a prediction commitment; the command does not start an agent or modify the ledger.
+`evofence budget [--adapter <name>] [--last <count>] [--json]` reads the ledger and reports the used share of configured budget thresholds, plus an estimate of remaining rounds based on the historical mean usage of completed runs/rounds. This is a reproducible historical-mean estimate, not a prediction commitment; the command does not start an agent or modify the ledger.
+
+For example, `budget --adapter pi --last 10` selects the ten most recent Pi starts. Filters match the exact adapter in `run.started` before taking the latest N starts in ledger order. Incomplete runs count toward N and appear in the ID-sorted list. Only terminal runs contribute to historical averages. The CLI verifies the entire hash chain before filtering.
 
 ### Command-surface conventions (0.4.0)
 
@@ -252,7 +255,7 @@ The repository includes native integrations for Codex, Claude Code, OpenCode, Pi
 
 ### DeepSeek Harness Cordis plugin
 
-The `evofence-cordis-runtime` Cordis plugin supports DeepSeek Harness `>=0.2.2-rc.5` and requires Node `>=24.9.0`. It uses `evofence/hosts/dsh` to bind a native DSH agent/session to the EvoFence session service. Build the checkout before linking the local bundle. [Integration guide](integrations/deepseek-harness/README.md)
+The `evofence-cordis-runtime` Cordis plugin supports DeepSeek Harness `>=0.2.2-rc.5` and requires Node `>=24.9.0`. It uses `evofence/hosts/dsh` to bind a native DSH agent/session to the EvoFence session service. Build the checkout before linking the local bundle. [Integration guide](integrations/deepseek-harness/README.md) · [Native sessions tested with 0.3.0-rc.4 and 0.2.2-rc.5](integrations/deepseek-harness/VERSION-MATRIX.md)
 
 ```sh
 npm run build
@@ -261,7 +264,7 @@ dsh --profile web --dump-config
 dsh --profile web
 ```
 
-The plugin requires `tools`, `agents`, and `sessionProjections`. It registers `evofence_status`, `evofence_continue`, `evofence_pause`, `evofence_resume`, `evofence_reconcile`, and `evofence_evaluate`. To bind a session, provide an `evofenceRuntime` composition and explicitly admit the agent through `sessionFor(agent)`. The composition supplies kernel policy, reservations, claims, and independent evaluation. [Composition contract](src/hosts/dsh/types.ts) · [DSH bundle guide](https://deepseek-harness.github.io/deepseek-harness/en/develop/basic/publish)
+Check for `evofence-cordis-runtime` in the configuration output. Activation requires `tools`, `agents`, `sessionProjections` and a provider for `evofenceRuntime`. The active plugin registers `evofence_status`, `evofence_continue`, `evofence_pause`, `evofence_resume`, `evofence_reconcile`, and `evofence_evaluate`. To bind a session, provide an `evofenceRuntime` composition and explicitly admit the agent through `sessionFor(agent)`. The composition supplies kernel policy, reservations, claims, and independent evaluation. [Composition contract](src/hosts/dsh/types.ts) · [DSH bundle guide](https://deepseek-harness.github.io/deepseek-harness/en/develop/basic/publish)
 
 Experiment manifest example:
 
@@ -315,7 +318,7 @@ npm pack --dry-run   # inspect the published tarball
 
 The source is TypeScript (`src/**/*.ts`) and the runtime and published artifact is `dist/` only: `package.json` points `bin.evofence` at `dist/cli.js`, and `exports["."]` / `types` at `dist/index.js` / `dist/index.d.ts`. `files` publishes `dist/`, `templates/`, `README.md`, `README.en.md`, `CHANGELOG.md`, `LICENSE` and `docs/pi-tool-strategy.md`. Tests import `dist/**` directly (ADR-0004), so `npm test` always builds first; re-run `npm run build` after editing source and never read a stale `dist/` as a test result.
 
-Several local-versus-CI facts worth knowing: `npm test` scopes discovery to `node --test "test/**/*.test.*"` so gitignored `experiments/capability/check.test.mjs` is not picked up locally, while local and CI host coverage can still differ when native Pi/DSH packages are installed locally. `npm run check:core-imports` is part of `check` and CI now, behind a shrink-only baseline: the 39 pre-existing I08 diagnostics are recorded, a new diagnostic fails, and a baseline entry that disappeared fails too. `npm run check:skips` asserts both the skip declarations and the test identities the runner actually skips — the real Pi/DSH suites skip on every CI leg because the native packages are not installed there, so a green CI run is not host coverage — and it is carried by `scripts/verify-ci-environment.mjs --skips`. `npm run check:gate-parity` keeps both `ci.yml` and `publish.yml` in parity with the project gates and requires a `timeout-minutes` in both workflows.
+Several local-versus-CI facts worth knowing: `npm test` scopes discovery to `node --test "test/**/*.test.*"` so gitignored `experiments/capability/check.test.mjs` is not picked up locally, while local and CI host coverage can still differ when native Pi/DSH packages are installed locally. `npm run check:core-imports` is part of `check` and CI now, behind a shrink-only baseline: a new diagnostic fails, and a baseline entry that disappeared fails too. `npm run check:skips` asserts both the skip declarations and the test identities the runner actually skips — the real Pi/DSH suites skip on every CI leg because the native packages are not installed there, so a green CI run is not host coverage — and it is carried by `scripts/verify-ci-environment.mjs --skips`. `npm run check:gate-parity` keeps both `ci.yml` and `publish.yml` in parity with the project gates and requires a `timeout-minutes` in both workflows.
 
 Consumers get types through `exports["."].types`, which resolves to `dist/index.d.ts`; the public API is whatever `src/index.ts` re-exports (no count is written down here, so an additive export does not make this line wrong). `npm pack --dry-run` confirms the tarball is the dist-only shape.
 

@@ -42,18 +42,24 @@ export function createTaskEvaluator(registration: Registration, context: Evaluat
       const bound = checkBinding(ref, { productKind: 'node-product', binding: context.binding, schema: ref.schema });
       if (!bound.ok) return storeFail(bound.error.code, 'observation does not match the current task attempt');
     }
+    // Always validate every observation. Index full references only within this evaluation.
+    const required = requiredRefs.map(canonical);
+    const wanted = new Set(required);
+    const byRef = new Map<string, typeof context.evidence[number]>();
+    const mainEvidence = [];
     for (const item of context.evidence) {
       if (context.digest.digest(item.bytes) !== item.ref.digest) {
         return storeFail('EFK_ARTIFACT_DIGEST_MISMATCH', 'measurement bytes differ from their pinned digest');
       }
+      const key = canonical(item.ref);
+      byRef.set(key, item);
+      if (wanted.has(key)) mainEvidence.push(item);
     }
-    const mainEvidence = context.evidence.filter(e => requiredRefs.some(ref => canonical(ref) === canonical(e.ref)));
-    const mainRefs = mainEvidence.map(e => e.ref);
-    for (const ref of requiredRefs) {
-      if (!mainRefs.some(r => canonical(ref) === canonical(r))) gap('artifact-bytes-missing', 'Collect the referenced artifact bytes for this attempt.', 'unknown');
+    for (const key of required) {
+      if (!byRef.has(key)) gap('artifact-bytes-missing', 'Collect the referenced artifact bytes for this attempt.', 'unknown');
     }
     for (const ref of task.acceptance.checkRefs) {
-      if (!context.evidence.some(e => canonical(ref) === canonical(e.ref))) gap('check-definition-missing', 'Load the pinned acceptance check definition.', 'unknown');
+      if (!byRef.has(canonical(ref))) gap('check-definition-missing', 'Load the pinned acceptance check definition.', 'unknown');
     }
     for (const metric of ['tests', 'outcome', 'artifact', 'host'] as const) {
       if (!providers.some(p => p.metric === metric)) gap(`${metric}-provider-missing`, `Register and select the required ${metric} measurement provider.`, 'unknown');
@@ -79,11 +85,11 @@ export function createTaskEvaluator(registration: Registration, context: Evaluat
         gap('outcome-artifact-missing', `Produce and verify declared outcome ${outcome.outcomeId}.`, 'unknown');
       }
     }
-    const branches = evaluateBranches(task, report, context, registration.issuer);
+    const branches = evaluateBranches(task, report, context, registration.issuer, byRef);
     if (!branches.ok) return branches;
     gaps.push(...branches.value.gaps);
     if (task.scope.workspaceRef !== null && (report.actualDiffRef === null || report.actualDiffRef.schema.name !== 'ActualDiff'
-      || !mainEvidence.some(e => canonical(e.ref) === canonical(report.actualDiffRef) && e.bytes.trim().length > 0))) {
+      || !byRef.get(canonical(report.actualDiffRef))?.bytes.trim())) {
       gap('actual-diff-missing', 'Collect the actual diff against the attempt base snapshot.', 'unknown');
     }
     if (!report.privacyChecked) gap('privacy-not-checked', 'Complete the artifact audience check before requesting reevaluation.', 'unknown');
@@ -118,7 +124,7 @@ export function createTaskEvaluator(registration: Registration, context: Evaluat
         digest: context.digest.digest(canonical(DEFS.TaskEvidenceReport)) },
       location: `evaluation:${context.binding.sessionId}:${digest.slice(7, 39)}`, visibility,
       expiresAt: null, partition: 'not-evaluation' };
-    const evidenceRefs = [...new Map(context.evidence.map(e => [canonical(e.ref), e.ref])).values()];
+    const evidenceRefs = Array.from(byRef.values(), item => item.ref);
     const reasons = [...new Set(gaps.map(g => g.gapReason))];
     const decision: DecisionRecord = { protocol: task.protocol,
       decisionId: `task-decision:${context.digest.digest(canonical([digest, registration.issuer, registration.version,

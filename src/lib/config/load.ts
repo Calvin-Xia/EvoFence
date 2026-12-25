@@ -25,7 +25,7 @@ import type {
   EvoFenceContract,
 } from '../../types/index.js';
 import { ADAPTER_NAMES } from '../../types/index.js';
-import { EvoFenceError, invariant } from '../errors.js';
+import { EvoFenceError, errorCode, invariant } from '../errors.js';
 import { assertInside } from '../fs.js';
 import { CONTRACT_DEFAULTS } from './schema.js';
 import { normalizedDocument, assertValidReport, validateDocument } from './validate.js';
@@ -36,14 +36,6 @@ export const POLICY_FILES: Record<Exclude<ConfigDocumentKind, 'experiment'>, str
   config: path.join('.evofence', 'config.yaml'),
   holdout: path.join('.evofence', 'private', 'holdout.yaml'),
 };
-
-function errorCode(error: unknown): string | undefined {
-  if (error && typeof error === 'object' && 'code' in error) {
-    const code = (error as { code?: unknown }).code;
-    return typeof code === 'string' ? code : undefined;
-  }
-  return undefined;
-}
 
 /** Parse policy YAML text with duplicate-key detection (`INVALID_YAML` on malformed input). */
 export function parsePolicyYaml(text: string, file: string): unknown {

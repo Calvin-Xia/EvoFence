@@ -1,11 +1,9 @@
-/**
- * The single error type and assertion helper for the whole control plane.
- *
- * Converted 1:1 from `src/lib/errors.js` (L2 io domain, node `l2_config`). Export surface is
- * unchanged (R2): `EvoFenceError` and `invariant` are still the only exports, and the runtime
- * shape of the error (`name`/`code`/`details`) is byte-for-byte the same, because callers such
- * as `cli.js` read `error.code` and `error.details` off it.
- */
+/** Read a system error code without assuming the thrown value is an Error. */
+export function errorCode(error: unknown): string | undefined {
+  if (!error || typeof error !== 'object' || !('code' in error)) return undefined;
+  return typeof error.code === 'string' ? error.code : undefined;
+}
+
 export class EvoFenceError extends Error {
   /** Stable, machine-readable failure code (e.g. `INVALID_CONTRACT`). An open set. */
   readonly code: string;

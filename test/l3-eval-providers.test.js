@@ -70,3 +70,25 @@ test('cp1 pinned contract digest rejects substituted task goals', () => {
   const f = fixture(); f.task.goal = 'substituted requirement';
   assert.equal(f.evaluate().error.code, 'EFK_ARTIFACT_BINDING_MISMATCH');
 });
+
+test('evidence lookup requires full structural equality and is rebuilt on every evaluation', () => {
+  const f = fixture();
+  const evaluator = createTaskEvaluator(registration(), f.context);
+  const evaluate = () => value(evaluator.evaluateReport(f.task, f.report));
+  const item = f.context.evidence.find(e => e.ref.id === f.product.id);
+  item.ref = Object.fromEntries(Object.entries(f.product).reverse());
+  assert.equal(evaluate().decision.outcome, 'completed');
+  item.ref.location = 'fixture:other';
+  assert.ok(evaluate().gaps.some(g => g.gapReason === 'artifact-bytes-missing'));
+  item.bytes = 'changed';
+  assert.equal(evaluator.evaluateReport(f.task, f.report).error.code, 'EFK_ARTIFACT_DIGEST_MISMATCH');
+});
+
+test('outcome aggregation retains duplicates, unexpected IDs and explicit failures', () => {
+  const yes = { outcomeId: 'out-1', met: true };
+  for (const [extra, status] of [[yes, 'unknown'], [{ outcomeId: 'unknown', met: true }, 'unknown'],
+    [{ ...yes, met: false }, 'failed']]) {
+    const result = value(fixture({ outcomes: { outcomes: [yes, extra] } }).evaluate());
+    assert.equal(result.measurements.find(m => m.metric === 'outcome').status, status);
+  }
+});

@@ -14,7 +14,7 @@ import { copyFile, constants, mkdir, lstat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { repositoryRoot } from './git.js';
-import { invariant } from './errors.js';
+import { errorCode, invariant } from './errors.js';
 import { Ledger, ledgerPath } from './ledger.js';
 import { POLICY_FILES, assertValidReport, validatePolicyFileSync } from './config/index.js';
 
@@ -86,15 +86,6 @@ const schemaFiles: Record<string, unknown> = {
     additionalProperties: true,
   },
 };
-
-/** `err.code` for a non-`Error` throw. */
-function errorCode(error: unknown): string | undefined {
-  if (error && typeof error === 'object' && 'code' in error) {
-    const code = (error as { code?: unknown }).code;
-    return typeof code === 'string' ? code : undefined;
-  }
-  return undefined;
-}
 
 async function ensureDirectorySafe(root: string, directory: string): Promise<void> {
   await mkdir(directory, { recursive: true });

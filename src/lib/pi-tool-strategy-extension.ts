@@ -122,6 +122,23 @@ export function installPiToolStrategy(pi: PiExtensionHost, {
     await restoreOriginalOrder();
   }
 
+  async function recordToolEvent(strategy: PiToolStrategy, reorder: boolean,
+    type: 'tool_call' | 'tool_result', fields: Record<string, unknown>): Promise<boolean> {
+    let order: string[] | null = null;
+    if (reorder) {
+      const active = pi.getActiveTools();
+      if (!validOrder(active)) throw new TypeError('Pi returned an invalid active tool list.');
+      const next = strategy.orderActiveTools(active);
+      if (!sameOrder(active, next)) {
+        pi.setActiveTools(next);
+        order = next;
+      }
+    }
+    if (await emit(type, fields) && (order === null || await emit('tool_order', { order }))) return true;
+    await disable('telemetry_unavailable', { logError: false });
+    return false;
+  }
+
   function register(eventName: string, handler: (event: unknown) => unknown): void {
     const dispose = pi.on(eventName, handler);
     if (typeof dispose === 'function') disposers.push(dispose as () => void);
@@ -174,26 +191,10 @@ export function installPiToolStrategy(pi: PiExtensionHost, {
       if (disabled || !controller) return;
       try {
         const decision = controller.onToolCall(event);
-        let orderedTools: string[] | null = null;
-        let orderChanged = false;
-        if (decision.blocked) {
-          const activeTools = pi.getActiveTools();
-          if (!validOrder(activeTools)) throw new TypeError('Pi returned an invalid active tool list.');
-          orderedTools = controller.orderActiveTools(activeTools);
-          orderChanged = !sameOrder(activeTools, orderedTools);
-          if (orderChanged) pi.setActiveTools(orderedTools);
-        }
-        if (!await emit('tool_call', {
+        if (!await recordToolEvent(controller, decision.blocked, 'tool_call', {
           tool_name: decision.toolName,
           blocked_repeat: decision.blocked,
-        })) {
-          await disable('telemetry_unavailable', { logError: false });
-          return;
-        }
-        if (orderChanged && !await emit('tool_order', { order: orderedTools })) {
-          await disable('telemetry_unavailable', { logError: false });
-          return;
-        }
+        })) return;
         if (decision.blocked) return { block: true, reason: decision.reason };
       } catch {
         await disable('tool_call');
@@ -204,26 +205,10 @@ export function installPiToolStrategy(pi: PiExtensionHost, {
       if (disabled || !controller) return;
       try {
         const observation = controller.onToolResult(event);
-        let orderedTools: string[] | null = null;
-        let orderChanged = false;
-        if (observation.toolName) {
-          const activeTools = pi.getActiveTools();
-          if (!validOrder(activeTools)) throw new TypeError('Pi returned an invalid active tool list.');
-          orderedTools = controller.orderActiveTools(activeTools);
-          orderChanged = !sameOrder(activeTools, orderedTools);
-          if (orderChanged) pi.setActiveTools(orderedTools);
-        }
-        if (!await emit('tool_result', {
+        if (!await recordToolEvent(controller, Boolean(observation.toolName), 'tool_result', {
           tool_name: observation.toolName,
           outcome: observation.outcome,
-        })) {
-          await disable('telemetry_unavailable', { logError: false });
-          return;
-        }
-        if (orderChanged && !await emit('tool_order', { order: orderedTools })) {
-          await disable('telemetry_unavailable', { logError: false });
-          return;
-        }
+        })) return;
         if (observation.feedback) {
           const resultEvent = event as { content: unknown };
           if (!Array.isArray(resultEvent.content)) throw new TypeError('Pi returned an invalid tool result.');

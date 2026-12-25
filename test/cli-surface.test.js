@@ -488,6 +488,19 @@ test('budget forecast is deterministic and does not change status', () => {
   assert.equal(forecast.tokens.used, null);
   assert.equal(forecast.usd.used, null);
 
+  const scoped = spawnCli(['budget', '--adapter=codex', '--last', '1', '--json'], ledgerFixture.root);
+  assert.equal(scoped.status, 0, scoped.stderr);
+  assert.deepEqual(JSON.parse(scoped.stdout), forecast);
+  const empty = spawnCli(['budget', '--adapter', 'pi', '--json'], ledgerFixture.root);
+  assert.equal(empty.status, 0, empty.stderr);
+  assert.deepEqual(JSON.parse(empty.stdout).runs, []);
+  for (const arg of ['--last=0', '--last=1.5', '--last=9007199254740992', '--adapter=']) {
+    const invalid = spawnCli(['budget', arg, '--json'], ledgerFixture.root);
+    assert.equal(invalid.status, 1);
+    assert.equal(invalid.stdout, '');
+    assert.equal(JSON.parse(invalid.stderr).error.code, 'USAGE');
+  }
+
   const statusAfter = spawnCli(['status'], ledgerFixture.root);
   assert.equal(statusAfter.status, 0, statusAfter.stderr);
   assert.equal(statusAfter.stdout, statusBefore.stdout, 'budget must not mutate the status view');

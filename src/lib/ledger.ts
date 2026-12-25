@@ -44,6 +44,7 @@ import {
   listEvents,
   listGenerations,
   listTables,
+  parseEvents,
 } from './ledger/queries.js';
 import {
   LEDGER_SCHEMA_VERSION,
@@ -273,7 +274,7 @@ export class Ledger {
       return {
         integrity,
         ...(projectionIntegrity === undefined ? {} : { projectionIntegrity }),
-        events: integrity.valid && projectionIntegrity?.valid !== false ? this.events() : [],
+        events: integrity.valid && projectionIntegrity?.valid !== false ? parseEvents(records) : [],
         generations,
       };
     })();

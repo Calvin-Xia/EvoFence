@@ -25,15 +25,20 @@ export interface LedgerReferenceInput {
 
 export function buildLedgerReference({ integrity, events, read_at }: LedgerReferenceInput): ReportLedgerReference {
   const readable = events ?? [];
-  const seqs = readable.map((event) => event.seq).filter((seq) => Number.isInteger(seq));
+  let first: number | null = null, last: number | null = null;
+  for (const { seq } of readable) {
+    if (!Number.isInteger(seq)) continue;
+    if (first === null || seq < first) first = seq;
+    if (last === null || seq > last) last = seq;
+  }
   const eventCount = Number.isInteger(integrity.events)
     ? (integrity.events as number)
     : integrity.valid ? readable.length : null;
   return {
     event_count: eventCount,
     head_hash: typeof integrity.head === 'string' ? integrity.head : null,
-    first_seq: seqs.length ? Math.min(...seqs) : null,
-    last_seq: seqs.length ? Math.max(...seqs) : null,
+    first_seq: first,
+    last_seq: last,
     read_at,
   };
 }

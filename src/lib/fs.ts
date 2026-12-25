@@ -8,16 +8,7 @@
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, rename, rm, writeFile, lstat } from 'node:fs/promises';
 import path from 'node:path';
-import { EvoFenceError, invariant } from './errors.js';
-
-/** Error code carried by a non-`Error` throw, or `undefined`. */
-function errorCode(error: unknown): string | undefined {
-  if (error && typeof error === 'object' && 'code' in error) {
-    const code = (error as { code?: unknown }).code;
-    return typeof code === 'string' ? code : undefined;
-  }
-  return undefined;
-}
+import { EvoFenceError, errorCode, invariant } from './errors.js';
 
 /** Recursively sort object keys so two equal values always stringify identically. */
 function sortedForHash(value: unknown): unknown {

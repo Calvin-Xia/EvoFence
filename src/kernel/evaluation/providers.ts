@@ -20,8 +20,8 @@ function measurement(metric: Provider['metric'], refs: Measurement['refs'], stat
 function provider(options: Options, metric: Provider['metric'],
   measure: (task: TaskContract, evidence: readonly AdmittedArtifact[]) => StoreResult<Measurement>): Provider {
   return { ...options, metric, measure(task, evidence) {
-    const selected = evidence.filter(e => canonical(e.ref.schema) === canonical(options.schema)
-      && canonical(e.ref.producer) === canonical(options.producer));
+    const schema = canonical(options.schema), producer = canonical(options.producer);
+    const selected = evidence.filter(e => canonical(e.ref.schema) === schema && canonical(e.ref.producer) === producer);
     if (selected.length === 0) return storeOk(measurement(metric, [], 'unknown', `${metric}-evidence-missing`,
       `Collect a fresh ${metric} observation through the registered provider.`));
     return measure(task, selected);
@@ -54,7 +54,9 @@ export function testsProvider(options: Options): Provider {
 /** The outcome observation explicitly enumerates every contract outcome; aggregate true is ignored. */
 export function outcomeProvider(options: Options): Provider {
   return provider(options, 'outcome', (task, evidence) => {
-    const values: { outcomeId: string; met: boolean | null }[] = [];
+    const required = new Set(task.requiredOutcomes.map(o => o.outcomeId));
+    const seen = new Set<string>(), passed: string[] = [];
+    let failed = false, valid = true;
     for (const item of evidence) {
       const parsed = json(item.bytes);
       if (!parsed.ok) return parsed;
@@ -63,16 +65,18 @@ export function outcomeProvider(options: Options): Provider {
         o !== null && typeof o === 'object' && typeof o.outcomeId === 'string' && [true, false, null].includes(o.met))) {
         return storeFail('EFK_SCHEMA_INVALID', 'outcome observation needs explicit outcomeId/met entries');
       }
-      values.push(...v.outcomes);
+      for (const { outcomeId, met } of v.outcomes) {
+        if (required.has(outcomeId) && met === false) failed = true;
+        if (!required.has(outcomeId) || seen.has(outcomeId) || met !== true) valid = false;
+        if (met === true) passed.push(outcomeId);
+        seen.add(outcomeId);
+      }
     }
-    const required = task.requiredOutcomes.map(o => o.outcomeId);
-    const failed = values.some(v => required.includes(v.outcomeId) && v.met === false);
-    const complete = required.every(id => values.filter(v => v.outcomeId === id).length === 1
-      && values.find(v => v.outcomeId === id)!.met === true) && values.every(v => required.includes(v.outcomeId));
+    const complete = valid && seen.size === required.size;
     return storeOk(measurement('outcome', evidence.map(e => e.ref), failed ? 'failed' : complete ? 'passed' : 'unknown',
       failed ? 'outcomes-failed' : complete ? null : 'outcomes-incomplete',
       'Verify every declared outcome independently and attach its fresh observation.', null,
-      values.filter(v => v.met === true).map(v => v.outcomeId)));
+      passed));
   });
 }
 

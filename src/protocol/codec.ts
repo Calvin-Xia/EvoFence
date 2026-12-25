@@ -14,6 +14,7 @@
  * invariants are checked: modules above it call `decode(...)` once and then trust the result, and
  * do not re-check the same field.
  */
+import { canonical } from './canonical.js';
 import type { Def } from './defs.js';
 import { checkSemanticVariant, findNestedProtocolError, refName, versionErrorFromFailure } from './constraints.js';
 import { fail, type ErrorEnvelope } from './errors.js';
@@ -40,23 +41,6 @@ function show(value: unknown): string {
   if (value === null) return 'null';
   if (typeof value === 'object') return 'object';
   return String(value);
-}
-
-/** Stable rendering for `uniqueItems`: matches kernel canonical() on undefined keys and non-finite numbers. */
-function canonical(value: unknown): string {
-  if (value === null || value === undefined) return 'null';
-  if (typeof value === 'string' || typeof value === 'boolean') return JSON.stringify(value);
-  if (typeof value === 'number') return Number.isFinite(value) ? JSON.stringify(value) : 'null';
-  if (Array.isArray(value)) return `[${value.map((item) => canonical(item)).join(',')}]`;
-  if (typeof value === 'object') {
-    const record = value as Record<string, unknown>;
-    const fields = Object.keys(record)
-      .filter((key) => record[key] !== undefined)
-      .sort()
-      .map((key) => `${JSON.stringify(key)}:${canonical(record[key])}`);
-    return `{${fields.join(',')}}`;
-  }
-  return JSON.stringify(String(value));
 }
 
 /**
@@ -94,9 +78,8 @@ function validateObject(spec: Def, value: unknown, at: string, depth: number): F
     }
   }
   if (spec.additionalProperties === false) {
-    const known = new Set(Object.keys(spec.properties ?? {}));
     for (const key of Object.keys(record)) {
-      if (!known.has(key)) return { keyword: 'additionalProperties', message: `${at}: unknown field "${key}"` };
+      if (!spec.properties || !Object.hasOwn(spec.properties, key)) return { keyword: 'additionalProperties', message: `${at}: unknown field "${key}"` };
     }
   } else if (spec.additionalProperties !== undefined) {
     for (const [key, item] of Object.entries(record)) {
@@ -215,11 +198,16 @@ function validate(spec: Def, value: unknown, at: string, depth = 0): Failure | n
   }
 
   if (spec.anyOf !== undefined) {
-    const failures = spec.anyOf.map((branch) => validate(branch, value, at, depth + 1));
-    const first = failures[0];
-    if (first !== undefined && first !== null && failures.every((failure) => failure !== null)) {
-      return { keyword: 'anyOf', message: `${at}: no anyOf branch matched (${first.message})` };
+    let first: Failure | null = null;
+    for (const branch of spec.anyOf) {
+      const failure = validate(branch, value, at, depth + 1);
+      if (failure === null) {
+        first = null;
+        break;
+      }
+      first ??= failure;
     }
+    if (first) return { keyword: 'anyOf', message: `${at}: no anyOf branch matched (${first.message})` };
   }
   if (spec.allOf !== undefined) {
     for (const branch of spec.allOf) {

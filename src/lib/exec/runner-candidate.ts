@@ -10,6 +10,7 @@ import { matchesGlob } from '../policy.js';
 import { evaluatePolicyGate } from '../gate/index.js';
 import { assertInside, stableStringify } from '../fs.js';
 import { EvoFenceError } from './errors.js';
+import type { RunContext } from './runner-context.js';
 import { removeWorktree } from '../git.js';
 import { runProcess } from '../process.js';
 import type { Claims, EvoFenceContract, Proposal } from '../../types/index.js';
@@ -53,6 +54,12 @@ export async function ensurePrivateIgnored(root: string): Promise<void> {
   const file = path.join(root, '.evofence', 'private', 'holdout.yaml');
   const check = await runProcess('git', ['check-ignore', '-q', file], { cwd: root, timeoutMs: 10000, maxOutputBytes: 10000 });
   if (check.code !== 0) throw new EvoFenceError('HOLDOUT_NOT_IGNORED', 'The private holdout file must be excluded from Git. Keep private regression tests out of commits and worktrees.');
+}
+
+/** Clear the live worktree only after its removal succeeds. */
+export async function cleanupCandidate(ctx: RunContext, worktree: string): Promise<void> {
+  await removeCandidate(ctx.root, worktree, ctx.runTempRoot);
+  ctx.state.worktree = null;
 }
 
 /** Remove one candidate worktree; a missing worktree is tolerated. */

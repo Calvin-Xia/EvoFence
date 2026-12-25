@@ -1,9 +1,7 @@
 /**
  * `report.budgets`: boundary-of-report token/USD totals, recomputed from the event chain.
  *
- * DOMAIN: report views (L2 node `l2_report`). Ported 1:1 from `src/lib/report.js` (the
- * `runTotals` / `tokenTotal` / `usdTotalMicros` / `invocation*Total*` cluster); the arithmetic is
- * unchanged, only annotated.
+ * DOMAIN: report views (L2 node `l2_report`). Shared by report and budget forecast.
  *
  * Per-run totals combine two sources: cumulative observations (which include every preceding
  * invocation, complete or not) and complete per-invocation telemetry. The reported value is the
@@ -25,66 +23,49 @@ export const TOKEN_TOTAL_EVENTS = ['budget.tokens.observed', 'budget.exhausted',
 export const USD_TOTAL_EVENTS = ['budget.usd.observed', 'budget.exhausted', 'budget.termination_failed', 'run.failed', 'run.finished'];
 
 type Payload = Record<string, JsonValue>;
-type TotalReader = (payload: Payload) => number | null;
-
-function runTotals(events: LedgerEvent[], eventTypes: readonly string[], cumulative: TotalReader, invocation: TotalReader): Map<string, number> {
-  const anchorsByRun = new Map<string, Array<{ seq: number; value: number }>>();
-  const invocationsByRun = new Map<string, Array<{ seq: number; value: number }>>();
-  for (const event of events) {
-    const runId = event.run_id ?? '';
-    const payload = payloadObject(event.payload) ?? {};
-    if (eventTypes.includes(event.event_type)) {
-      const value = cumulative(payload);
-      if (value !== null) {
-        const anchors = anchorsByRun.get(runId) ?? [];
-        anchors.push({ seq: event.seq, value });
-        anchorsByRun.set(runId, anchors);
-      }
-      continue;
-    }
-    if (event.event_type === 'adapter.finished') {
-      const value = invocation(payloadObject(payload.reported_usage) ?? {});
-      if (value === null) continue;
-      const invocations = invocationsByRun.get(runId) ?? [];
-      invocations.push({ seq: event.seq, value });
-      invocationsByRun.set(runId, invocations);
-    }
-  }
-
-  const totals = new Map<string, number>();
-  for (const runId of new Set([...anchorsByRun.keys(), ...invocationsByRun.keys()])) {
-    const anchors = anchorsByRun.get(runId) ?? [];
-    const invocations = invocationsByRun.get(runId) ?? [];
-    let total = invocations.length ? invocations.reduce((sum, item) => sum + item.value, 0) : null;
-    for (const anchor of anchors) {
-      const estimate = anchor.value + invocations
-        .filter((item) => item.seq > anchor.seq)
-        .reduce((sum, item) => sum + item.value, 0);
-      if (total === null || estimate > total) total = estimate;
-    }
-    if (total !== null) totals.set(runId, total);
-  }
-  return totals;
-}
-
 export interface BudgetRunTotals {
   tokens_total: number | null;
   usd_total_micros: number | null;
 }
 
-/** Reuse the complete cumulative/invocation reducer for per-run report consumers. */
+/** Accept unsorted rows without copying normal ledger snapshots. */
+function ordered(events: LedgerEvent[]): LedgerEvent[] {
+  if (!events.some((event, i) => i > 0 && event.seq <= events[i - 1].seq)) return events;
+  // Anchors count only invocations strictly after their sequence.
+  return [...events].sort((a, b) => a.seq - b.seq
+    || Number(b.event_type === 'adapter.finished') - Number(a.event_type === 'adapter.finished'));
+}
+
+/** Each complete invocation increments every estimate equally. An anchor adds one
+ * candidate. Keeping the maximum per metric suffices even for stale anchors. */
 export function buildBudgetTotalsByRun(events: LedgerEvent[]): Map<string, BudgetRunTotals> {
-  const tokenTotals = runTotals(events, TOKEN_TOTAL_EVENTS, tokenTotal, invocationTokenTotal);
-  const usdTotals = runTotals(events, USD_TOTAL_EVENTS, usdTotalMicros, invocationUsdTotalMicros);
-  const runIds = new Set([...tokenTotals.keys(), ...usdTotals.keys()]);
-  const rows = [...runIds].map((runId): [string, BudgetRunTotals] => {
-    const usd = usdTotals.get(runId);
-    return [runId, {
-      tokens_total: tokenTotals.get(runId) ?? null,
-      usd_total_micros: usd ?? null,
-    }];
-  });
-  return new Map(rows);
+  const totals = new Map<string, BudgetRunTotals>();
+  for (const event of ordered(events)) {
+    const invocation = event.event_type === 'adapter.finished';
+    const payload = payloadObject(event.payload);
+    if (!payload) continue;
+    const usage = invocation ? payloadObject(payload.reported_usage) : null;
+    const tokens = usage ? invocationTokenTotal(usage)
+      : TOKEN_TOTAL_EVENTS.includes(event.event_type) ? tokenTotal(payload) : null;
+    const usd = usage ? invocationUsdTotalMicros(usage)
+      : USD_TOTAL_EVENTS.includes(event.event_type) ? usdTotalMicros(payload) : null;
+    if (tokens === null && usd === null) continue;
+
+    const id = event.run_id ?? '';
+    let row = totals.get(id);
+    if (!row) {
+      row = { tokens_total: null, usd_total_micros: null };
+      totals.set(id, row);
+    }
+    if (tokens !== null) row.tokens_total = advance(row.tokens_total, tokens, invocation);
+    if (usd !== null) row.usd_total_micros = advance(row.usd_total_micros, usd, invocation);
+  }
+  return totals;
+}
+
+function advance(previous: number | null, value: number, invocation: boolean): number {
+  if (previous === null) return value;
+  return invocation ? previous + value : Math.max(previous, value);
 }
 
 function tokenTotal(payload: Payload): number | null {
@@ -120,10 +101,10 @@ function invocationUsdTotalMicros(usage: Payload): number | null {
 /** `report.budgets`. Both totals are `null` when no complete telemetry exists. */
 export function buildBudgets(events: LedgerEvent[]): { tokens_total: number | null; usd_total: number | null } {
   const totals = buildBudgetTotalsByRun(events);
-  const tokenValues = [...totals.values()].map((value) => value.tokens_total).filter((value): value is number => value !== null);
-  const usdValues = [...totals.values()].map((value) => value.usd_total_micros).filter((value): value is number => value !== null);
-  return {
-    tokens_total: tokenValues.length ? tokenValues.reduce((total, value) => total + value, 0) : null,
-    usd_total: usdValues.length ? usdValues.reduce((total, value) => total + value, 0) / MICROS_PER_USD : null,
-  };
+  let tokens: number | null = null, micros: number | null = null;
+  for (const row of totals.values()) {
+    if (row.tokens_total !== null) tokens = (tokens ?? 0) + row.tokens_total;
+    if (row.usd_total_micros !== null) micros = (micros ?? 0) + row.usd_total_micros;
+  }
+  return { tokens_total: tokens, usd_total: micros === null ? null : micros / MICROS_PER_USD };
 }

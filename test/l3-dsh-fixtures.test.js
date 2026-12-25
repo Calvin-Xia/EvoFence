@@ -1,6 +1,6 @@
 // Native Cordis/AgentLoop/ToolRuntime/projections. Only the LLM and persistence are fixtures.
 import assert from 'node:assert/strict';
-import { loadNative, inspectInstallation } from '../scripts/probes/dsh-probe-support.mjs';
+import { loadNative, inspectInstallation, mountNativeServices } from '../scripts/probes/dsh-probe-support.mjs';
 import { isSupportedDshVersion } from '../dist/hosts/dsh/version.js';
 import * as plugin from '../integrations/deepseek-harness/index.js';
 import { harness, value } from './l2-runtime-support.test.js';
@@ -91,18 +91,7 @@ export async function fixture(options = {}) {
     }
   }
   async function mount(plugin, config) { const fiber = ctx.plugin(plugin, config); await deadline(fiber.await()); return fiber; }
-  for (const name of ['dsh-agent', 'dsh-session', 'dsh-session-projection', 'dsh-system-prompt', 'dsh-llm', 'dsh-tools']) await mount(sdk[name].default, {});
-  await mount(sdk['dsh-tool-executor-native'], {});
-  await mount(MemoryPersistence);
-  await mount(sdk['dsh-agent-loop'].default, { agents: [], maxParallelToolCalls: 1 });
-  if (options.team) {
-    await mount(sdk['dsh-fs-local'].default, {});
-    await mount(sdk['dsh-working-directory'].default, { defaultDirectory: process.cwd() });
-    await mount(sdk['dsh-subagent'].default, { maxDepth: 2, maxActiveSubagents: 2 });
-    await mount(sdk['dsh-subagent-spawn-in-process'], { providerName: 'spawn' });
-    await mount(sdk['dsh-subagent-fork-in-process'], { providerName: 'fork' });
-    await mount(sdk['dsh-agent-team'].default, { maxTasks: 4 });
-  }
+  await mountNativeServices(sdk, (_name, plugin, config) => mount(plugin, config), MemoryPersistence, options.team);
   ctx.llm.registerAdapter(['offline-l3'], new FixtureAdapter());
   ctx.systemPrompt.section({ name: 'host-existing', order: 10, text: 'HOST_CONTEXT remains owned by the native host.' });
   for (const name of ['host_echo', 'host_denied', 'host_failure']) ctx.tools.register(sdk['dsh-tools'].defineTool({ name, description: name,

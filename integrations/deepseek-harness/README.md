@@ -53,7 +53,7 @@ Hook loss, callback/runtime errors and plugin teardown refuse further evolution 
 
 Invocation identity uses the durable native settlement sequence. Token counters preserve uncached input, cache reads, cache writes and output. For usage, missing counters and absent USD/invoice values remain `null`. The runtime retains reservations when cost is unknown. Each model effect admits one native request, so implicit extra loop steps are rejected. The session binding also denies DSH loop retries before the provider runs. The provider's own transport retry behavior is outside DSH's request hook.
 
-The `0.2.2-rc.5` bundle supports `host.agent`, `host.tool` and scoped native cancellation. The earlier rc.2 Team delegation path is not part of this revision: DSH rc.5 routes those operations through its Subagent service, which this binding does not govern.
+The binding supports `host.agent`, `host.tool` and scoped native cancellation on both tested SDKs. DSH routes team delegation through its Subagent service. EvoFence does not govern those children.
 
 ## Native verification
 
@@ -62,8 +62,9 @@ Point `EVOFENCE_DSH_PACKAGE_ROOT` at the installed `@deepseek-ai/dsh` package di
 ```sh
 npm run build
 node --test test/l3-dsh-session.test.js test/dsh-adaptation-fixes.test.js
+node scripts/probes/dsh-native-probe.mjs
 ```
 
-The suites use real Cordis, AgentLoop, ToolRuntime and projections with a synthetic LLM and in-memory persistence; they need the host package on disk, so CI skips them when it is absent.
+The native session tests load the plugin with a supplied runtime. The separate offline probe exercises host services and writes diagnostics under `.evofence/out/probes/dsh/`. Check `offline-trace.json` for the observed version, three checkpoints and limitations. Both use a synthetic model and memory persistence. The native session suite skips when the SDK is absent.
 
-What the checked-in evidence does and does not cover is tracked in [VERSION-MATRIX.md](VERSION-MATRIX.md): the recorded native trace pins **0.2.0-rc.2**, the bundle floor is **0.2.2-rc.5**, and no live paid model request has been recorded at any version.
+[Version matrix](VERSION-MATRIX.md) covers the tested `0.3.0-rc.4` and `0.2.2-rc.5` packages. The older `0.2.0-rc.2` evidence scripts for fault injection and lane acceptance are historical. No paid live model request has been recorded.

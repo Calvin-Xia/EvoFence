@@ -86,7 +86,22 @@ const sharedModules = [
   'dsh-session-persistence', 'dsh-subagent', 'dsh-subagent-spawn-in-process',
   'dsh-subagent-fork-in-process',
 ];
-const currentModules = [...sharedModules, 'dsh-agent-team', 'dsh-tool-executor-native', 'dsh-fs-local', 'dsh-working-directory'];
+// The native root moved from an executor to a registry. Resolve relative to the
+// selected host, and never retry a failed plugin import with a different backend.
+function nativeRoot(require) {
+  try {
+    require.resolve('@deepseek-ai/dsh-tool-registry-native');
+    return 'dsh-tool-registry-native';
+  } catch (error) {
+    if (error.code !== 'MODULE_NOT_FOUND') throw error;
+    return 'dsh-tool-executor-native';
+  }
+}
+
+function modulesFor(root) {
+  const services = root === 'dsh-tool-registry-native' ? ['dsh-session-store', 'dsh-session-data', 'dsh-session-data-persisted'] : [];
+  return [...sharedModules, ...services, 'dsh-agent-team', root, 'dsh-fs-local', 'dsh-working-directory'];
+}
 
 export function inspectInstallation(packageRoot = resolvePackageRoot()) {
   const manifestFile = path.join(packageRoot, 'package.json');
@@ -97,7 +112,7 @@ export function inspectInstallation(packageRoot = resolvePackageRoot()) {
   const files = ['package.json', 'lib/bin.js'].filter(file => fs.existsSync(path.join(packageRoot, file)))
     .map(file => ({ package: pkg.name, version: pkg.version, file, sha256: digest(path.join(packageRoot, file)) }));
   const packages = [];
-  for (const name of currentModules) {
+  for (const name of modulesFor(nativeRoot(resolve))) {
     try {
       const file = resolve.resolve('@deepseek-ai/' + name + '/package.json');
       const info = readJson(file);
@@ -105,6 +120,7 @@ export function inspectInstallation(packageRoot = resolvePackageRoot()) {
       const dir = path.dirname(file);
       packages.push({ name: info.name, version: info.version, directory: fs.realpathSync(dir) });
       for (const relative of ['package.json', 'lib/index.js', 'lib/types/index.d.ts',
+        ...(name === 'dsh-tools' ? ['lib/types/events.d.ts', 'lib/types/contracts.d.ts'] : []),
         ...(name === 'dsh-agent' ? ['lib/types/runtime-types.d.ts'] : []),
         ...(name === 'dsh-llm' ? ['lib/types/types.d.ts'] : []),
         ...(name === 'dsh-subagent' ? ['lib/types/internal.js'] : []),
@@ -121,13 +137,17 @@ export function inspectInstallation(packageRoot = resolvePackageRoot()) {
 
 export function inspectDeclarations(installation) {
   const observations = [];
+  const split = installation.packages?.some(p => p.name === '@deepseek-ai/dsh-session-store');
   const specs = [
     ['dsh-agent', 'lib/types/runtime-types.d.ts', ['agent/created', 'agent/disposed', 'agent/status', 'agent/pre-step', 'agent/request', 'agent/request-error', 'agent/assistant-stream', 'cancel(', 'whenIdle(']],
     ['dsh-agent', 'lib/types/index.d.ts', ['create(', 'resume(', 'currentInitiator(', 'requireInitiator(', 'withInitiator<']],
-    ['dsh-tools', 'lib/types/index.d.ts', ['tools/pre-execute', 'tools/result', 'agent?: Agent', 'execute(', 'guard(guard:']],
+    ['dsh-tools', 'lib/types/events.d.ts', ['tools/pre-execute', 'tools/result']],
+    ['dsh-tools', 'lib/types/contracts.d.ts', ['agent?: Agent']],
+    ['dsh-tools', 'lib/types/index.d.ts', ['execute(', 'guard(guard:']],
     ['dsh-agent-team', 'lib/types/index.d.ts', ['setEnabled(', 'createTask(', 'getTask(', 'listTasks(', 'updateTask(']],
-    ['dsh-session-projection', 'lib/types/index.d.ts', ['stateVersion:', 'register<', 'restore(', 'apply(']],
-    ['dsh-session-persistence-jsonl', 'lib/types/index.d.ts', ['Jsonl', 'open(']],
+    ['dsh-session-projection', 'lib/types/index.d.ts', ['stateVersion:', 'register<', split ? 'snapshotData(' : 'restore(', 'apply(']],
+    ['dsh-session-persistence-jsonl', 'lib/types/index.d.ts', ['Jsonl']],
+    ['dsh-session-persistence', 'lib/types/index.d.ts', ['open(']],
     ['dsh-llm', 'lib/types/types.d.ts', ['Usage', 'inputTokens', 'outputTokens', 'usage']],
   ];
   for (const [name, file, symbols] of specs) {
@@ -190,53 +210,41 @@ export function refusePaidPath() {
 export async function loadNative(packageDirectory = packageRoot) {
   const manifest = path.join(packageDirectory, 'package.json');
   const require = createRequire(manifest);
-  const modules = currentModules;
+  const root = nativeRoot(require);
+  const modules = modulesFor(root);
   const result = {};
   for (const name of ['cordis', ...modules, 'zod']) {
     const specifier = name === 'zod' ? name : '@deepseek-ai/' + name;
     result[name] = await import(pathToFileURL(require.resolve(specifier)).href);
   }
-  return result;
+  return { ...result, nativeToolRoot: result[root], nativeToolRootName: root };
+}
+
+/** Mount the native services used by both offline probes and the integration fixtures. */
+export async function mountNativeServices(sdk, mount, persistence, team) {
+  await mount('memory-fixture', persistence);
+  const sessions = sdk['dsh-session-store'] ? ['dsh-session-data-persisted', 'dsh-session-store'] : ['dsh-session'];
+  for (const name of [...sessions, 'dsh-session-projection', 'dsh-agent', 'dsh-system-prompt', 'dsh-llm', 'dsh-tools']) {
+    await mount(name, sdk[name].default, {});
+  }
+  await mount(sdk.nativeToolRootName, sdk.nativeToolRoot, {});
+  await mount('dsh-agent-loop', sdk['dsh-agent-loop'].default, { agents: [], maxParallelToolCalls: 1 });
+  if (!team) return;
+  await mount('dsh-fs-local', sdk['dsh-fs-local'].default, {});
+  await mount('dsh-working-directory', sdk['dsh-working-directory'].default, { defaultDirectory: process.cwd() });
+  await mount('dsh-subagent', sdk['dsh-subagent'].default, { maxDepth: 2, maxActiveSubagents: 2 });
+  await mount('spawn', sdk['dsh-subagent-spawn-in-process'], { providerName: 'spawn' });
+  await mount('fork', sdk['dsh-subagent-fork-in-process'], { providerName: 'fork' });
+  await mount('team', sdk['dsh-agent-team'].default, { maxTasks: 4 });
 }
 
 export function provenance(targetVersion = DSH_HOST_VERSION) {
-  const logCandidates = [
-    process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'npm-cache/_logs') : null,
-    path.join(os.homedir(), 'AppData/Local/npm-cache/_logs'),
-    path.join(os.homedir(), '.npm/_logs'),
-  ].filter(Boolean);
-  const logRoot = logCandidates.find(dir => fs.existsSync(dir)) ?? logCandidates[0];
-  const evidence = [], missingEvidenceFiles = [];
-  for (const filename of ['2026-10-01T10_00_16_268Z-debug-0.log', '2026-10-01T10_00_20_719Z-debug-0.log']) {
-    const file = path.join(logRoot, filename);
-    if (!fs.existsSync(file)) { missingEvidenceFiles.push(file); continue; }
-    const match = fs.readFileSync(file, 'utf8').match(/verbose argv "i" "--global" "@deepseek-ai\/dsh@(latesr|latest)"/);
-    // Capture only the allowlisted argv fragment, never whole npm logs.
-    evidence.push({ file, sha256: digest(file), observedArgv: match ? ['i', '--global', '@deepseek-ai/dsh@' + match[1]] : null,
-      capturedFragment: match?.[0] ?? null, evidenceLevel: 'selected-local-log-fragment' });
-  }
-  const logSequenceVerified = evidence.length === 2 && evidence.every(item => item.observedArgv);
   const integrationFile = path.join(root, 'integrations/deepseek-harness/package.json');
   const integration = readJson(integrationFile);
   const compatibleWithDeclaredHostRange = versionMatches(targetVersion, integration.engines?.dsh);
   return {
-    drift: { observedExternalChange: true, from: '0.1.7-rc.1', to: '0.2.0-rc.2',
-      observationSource: 'Orchestrator session report; historical transition is not independently reproduced by this artifact',
-      verificationStatus: logSequenceVerified ? 'verified-log-sequence' : 'unverified',
-      beforeObservation: { localTime: '2026-10-01 17:57 Asia/Shanghai', source: 'Orchestrator reports prior dsh --version; not re-observed by this probe' },
-      changeTime: logSequenceVerified ? '2026-10-01T10:00:20.719Z' : null, evidence, missingEvidenceFiles,
-      collection: { npmLogPathsChecked: 2, npmLogsRead: evidence.length > 0, npmLogsReadCount: evidence.length,
-        missingBeforeThisCollection: missingEvidenceFiles.length > 0,
-        absenceObservedLocally: missingEvidenceFiles.length > 0,
-        reportedCause: missingEvidenceFiles.length ? 'Independent review reports npm logs-max:10 rotation before collection; rotation policy not reverified by this probe' : null },
-      attributedTo: 'external (user-side), not this fleet',
-      attributionBasis: 'Orchestrator attribution; this probe executor ran no install command',
-      note: logSequenceVerified ? 'Both selected local argv fragments captured; operator attribution remains an orchestrator report, not a conclusion from argv' : 'Historical npm argv and change time are unverified here; original logs are missing or unmatched, and this artifact contains no reconstructed raw log',
-      reportedChange: { source: 'Orchestrator messages in this session, not recovered npm files',
-        changeTime: '2026-10-01T10:00:20.719Z',
-        commands: ['npm i --global @deepseek-ai/dsh@latesr', 'npm i --global @deepseek-ai/dsh@latest'],
-        note: 'Orchestrator reports a four-second interval and infers a manual retry; neither argv nor operator identity is locally verified when evidence is unavailable' },
-      targetChangeAuthorizedBy: 'User reply: 就用最新版; orchestrator explicitly selects 0.2.0-rc.2' },
+    drift: { verificationStatus: 'unverified', missingEvidenceFiles: [],
+      collection: { npmLogPathsChecked: 0, npmLogsRead: false, npmLogsReadCount: 0 } },
     integrationGap: { file: 'integrations/deepseek-harness/package.json', sha256: digest(integrationFile),
       name: integration.name, version: integration.version, engines: integration.engines,
       peerDependencies: integration.peerDependencies, observedHostVersion: targetVersion,

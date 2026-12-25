@@ -10,9 +10,18 @@ Which DSH version each artifact under [evidence/](evidence) describes, and what 
 | `evidence/native-revalidation/live-trace.json` | — | paid live request | `status: not-run`, `paidRequests: 0` |
 | `evidence/version-decision.json` | `0.2.0-rc.2` | declared/observed equality check | historical |
 | `evidence/gates.json` | `0.2.0-rc.2` | 22-case session suite output | historical |
-| this table, 2026-11-25 | `0.2.2-rc.5` | 21-case native fixture run, no provider call | current, fixture-level |
+| this table, 2026-11-25 | `0.2.2-rc.5` | 21-case native fixture run, no provider call | earlier desktop fixture |
+| Native session tests and offline probe | `0.2.2-rc.5` and `0.3.0-rc.4` | npm packages, Node 24.24.0 on Windows x64 | 21/21 each, three probe checkpoints each |
 
 The `0.2.0-rc.2` artifacts were recorded while the bundle still declared `0.2.0-rc.2`; `version-decision.json` carries the hash of that older manifest and does not describe the current one. `evidence/` is git-ignored except for its probe scripts, so those files exist only in a working copy that generated them.
+
+## Native SDK verification on 2026-12-25
+
+The shared test loader resolves the selected host’s native tool registry and session data/store services on 0.3. The 0.2.2 package uses the native executor and session service. The Cordis bundle continues to consume the injected tools, agents and projections. Both versions exposed only status and continue to the delegated model. Unloading the plugin removed its controls and projection while preserving host tools.
+
+The offline probe checks task revisions, live root identity, child message receipt and native session resume. It rejects a missing event on both SDKs. The 0.3 path reconstructs the projection from a validated full log. Only the older path exercises projection checkpoint restore and incompatible version rejection. Neither proves crash recovery or subagent governance.
+
+An isolated 0.3.0-rc.4 web profile with the local bundle in its package list emitted `evofence-cordis-runtime` in `--dump-config`. This checks profile composition only. A provider must inject `evofenceRuntime` for activation.
 
 ## Native fixture run at 0.2.2-rc.5 (2026-11-25)
 

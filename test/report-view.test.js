@@ -559,3 +559,54 @@ test('the view modules never import the runner or the ledger implementation', as
     }
   }
 });
+
+test('large snapshots keep the full range and highest iteration without spreading arguments', async () => {
+  const events = [{ seq: 1, event_type: 'run.started', run_id: 'history', payload: {} }];
+  for (let i = 1; i <= 200000; i++) {
+    events.push({ seq: i + 1, event_type: 'adapter.finished', run_id: 'history', payload: { iteration: i } });
+  }
+  const ledger = { readSnapshot: () => ({ integrity: { valid: true }, events, generations: [] }) };
+  const report = await buildEvolutionReport({ ledger, root: '.' });
+  assert.equal(report.ledger.first_seq, 1);
+  assert.equal(report.ledger.last_seq, 200001);
+  assert.equal(report.runs[0].iterations, 200000);
+  assert.equal(report.runs[0].status, 'INCOMPLETE');
+});
+
+test('budget filters starts before taking the last N and keeps entire interleaved runs', () => {
+  const events = [];
+  const add = (run_id, event_type, payload) => events.push({ run_id, event_type, payload, seq: events.length + 1 });
+  add('old', 'run.started', { adapter: 'pi' });
+  add('z', 'run.started', { adapter: 'pi' });
+  add('z', 'budget.usd.observed', { observed_total_usd_micros: 250000, limit_usd: 2 });
+  add('a', 'run.started', { adapter: 'pi' });
+  add('other', 'run.started', { adapter: 'codex' });
+  add('old', 'run.finished', { iterations: 20 });
+  add('z', 'run.failed', { iterations: 2 });
+  const forecast = buildBudgetForecast({ events }, { adapter: 'pi', last: 2 });
+  assert.deepEqual(forecast.runs.map(row => row.run_id), ['a', 'z']);
+  assert.equal(forecast.run_count, 1);
+  assert.equal(forecast.rounds_used, 2);
+  assert.equal(forecast.usd.limit, 2);
+  assert.equal(forecast.usd.used_ratio, 0.125);
+  assert.equal(buildBudgetForecast({ events }, { last: 1 }).runs[0].run_id, 'other');
+});
+
+test('budget anchors floor stale observations without double counting same-sequence calls', () => {
+  const events = [];
+  const add = (seq, event_type, payload) => events.push({ seq, event_type, run_id: 'r', payload });
+  const call = { reported_usage: { tokens_complete: true, tokens_total: 7, cost_complete: true,
+    cost_currency: 'USD', reported_cost: 0.03 } };
+  add(1, 'run.started', {});
+  add(5, 'budget.tokens.observed', { observed_total: 8 });
+  add(4, 'adapter.finished', call);
+  add(2, 'budget.tokens.observed', { observed_total: 100 });
+  add(2, 'adapter.finished', call);
+  add(3, 'budget.usd.observed', { observed_total_usd_micros: 0 });
+  add(6, 'run.finished', { iterations: 2 });
+  const before = structuredClone(events);
+  const forecast = buildBudgetForecast({ events });
+  assert.equal(forecast.tokens.used, 107);
+  assert.equal(forecast.usd.used, 0.06);
+  assert.deepEqual(events, before);
+});

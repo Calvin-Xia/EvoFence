@@ -5,14 +5,6 @@
  * THIS FILE IS THE MANIFEST (DoD 1). It is deliberately data-only — no handler logic, no I/O —
  * so it can be reviewed, diffed and consumed by docs, integration adapters and the smoke test.
  * `src/lib/cli/commands.ts` exposes the lookup/help API over it; `src/cli.ts` is the entry.
- *
- * BREAKING CHANGES vs 0.3.0 (authorized by ADR-0003; recorded here because `docs/` belongs to
- * l4_docs):
- *   1. `--json` is accepted by EVERY subcommand (0.3.0 only honoured it on run/diff/report/status)
- *      and, when present, a failure is reported as ONE JSON object on stderr instead of the
- *      `[CODE] message` text.
- *   2. Unknown flags are rejected everywhere. 0.3.0 silently ignored an unknown value flag on
- *      `run` (`--foo bar`) and treated stray arguments on `init`/`proposal` as positional noise.
  */
 import type { CommandSpec, FlagSpec, SmokeFixture, SmokeSpec } from './spec.js';
 
@@ -272,8 +264,12 @@ export const COMMANDS: readonly CommandSpec[] = [
   {
     name: 'budget',
     group: 'budget',
-    summary: 'Read ledger usage and thresholds into a deterministic historical-mean forecast.', usage: 'budget [--json]',
-    positionals: [], flags: [JSON_FLAG], json: 'flag',
+    summary: 'Read ledger usage and thresholds into a deterministic historical-mean forecast.', usage: 'budget [--adapter <name>] [--last <count>] [--json]',
+    positionals: [], flags: [
+      { name: 'adapter', key: 'adapter', kind: 'value', description: 'Match the adapter recorded at run start.' },
+      { name: 'last', key: 'last', kind: 'value', description: 'Select the latest N matching starts, including incomplete runs.' },
+      JSON_FLAG,
+    ], json: 'flag',
     exits: exits('the read-only budget forecast was rendered; remaining rounds use the historical mean and are not a prediction commitment', 'usage error, an unreadable/incompatible ledger, or a failed ledger integrity check'),
     smoke: inLedger(['budget'], 0), jsonSmoke: inLedger(['budget', '--json'], 0),
   },

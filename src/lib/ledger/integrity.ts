@@ -41,7 +41,6 @@ export function verifyProjectionConsistency(
 ): LedgerVerification {
   const head = records.length ? records[records.length - 1].event_hash : ZERO_HASH;
   const acceptedById = new Map<string, { event: LedgerEventRecord; payload: Record<string, unknown> }>();
-  const rollbackEvents: { event: LedgerEventRecord; targetId: string }[] = [];
   let expectedActiveId: string | null = null;
 
   for (const record of records) {
@@ -71,7 +70,6 @@ export function verifyProjectionConsistency(
       if (!payload || typeof payload.generation_id !== 'string' || !acceptedById.has(payload.generation_id)) {
         return invalidAt(record.seq, record.previous_hash, record.event_hash);
       }
-      rollbackEvents.push({ event: record, targetId: payload.generation_id });
       expectedActiveId = payload.generation_id;
     }
   }
@@ -97,7 +95,6 @@ export function verifyProjectionConsistency(
     }
   }
 
-  void rollbackEvents;
   if (activeGenerationId !== expectedActiveId) {
     return invalidAt(records.length + 1, head, ZERO_HASH);
   }

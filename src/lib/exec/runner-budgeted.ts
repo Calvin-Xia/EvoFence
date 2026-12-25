@@ -24,6 +24,12 @@ export interface BudgetedAdapterOptions {
   allowUnisolatedAgent: boolean;
 }
 
+/** Stop after a rejected candidate when either failure counter hits its limit. */
+export function failureLimitReached(ctx: RunContext): boolean {
+  const { reason } = evaluateRunBudget(ctx);
+  return reason === 'MAX_FAILED_CANDIDATES' || reason === 'MAX_CONSECUTIVE_NO_IMPROVEMENT';
+}
+
 /** Shared budget-gate evaluation over the live run counters. */
 export function evaluateRunBudget(ctx: RunContext, now = Date.now()): BudgetGateJudgement {
   const budgets = ctx.contract?.budgets;

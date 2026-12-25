@@ -89,3 +89,13 @@ test('negative control: the digest check is not a no-op', () => {
   err(store.put(ref, 'goodbye'), 'EFK_ARTIFACT_DIGEST_MISMATCH');
   assert.equal(ok(store.put(ref, 'hello')).disposition, 'stored', 'the correct bytes must still be accepted');
 });
+
+test('updates to the caller reference cannot rebind stored bytes', () => {
+  const store = createMemoryArtifactStore({ digest: digestPort });
+  const ref = artifactRef('art-immutable', 'first');
+  ok(store.put(ref, 'first'));
+  ref.digest = digestPort.digest('second');
+  err(store.get(ref), 'EFK_ARTIFACT_BINDING_MISMATCH');
+  err(store.put(ref, 'second'), 'EFK_ARTIFACT_DIGEST_MISMATCH');
+  assert.equal(ok(store.get(artifactRef(ref.id, 'first'))), 'first');
+});

@@ -192,6 +192,7 @@ evofence rollback <generation-id> --json
 evofence report evolution-report.md
 evofence report evolution-report.json --json
 evofence budget --json
+evofence budget --adapter pi --last 10 --json
 evofence doctor --fix --json
 evofence diff <generation-id> [--json]
 ```
@@ -202,7 +203,9 @@ evofence diff <generation-id> [--json]
 
 ### 只读预算估计
 
-`evofence budget [--json]` 只读汇总 ledger 的预算使用情况，报告已用量相对阈值的比例，并按已完成运行/轮次的历史平均用量估计剩余轮数。这个剩余轮数是可复算的历史均值估计，不是预测承诺；命令不会启动智能体或修改 ledger。
+`evofence budget [--adapter <name>] [--last <count>] [--json]` 只读汇总 ledger 的预算使用情况，报告已用量相对阈值的比例，并按已完成运行/轮次的历史平均用量估计剩余轮数。这个剩余轮数是可复算的历史均值估计，不是预测承诺；命令不会启动智能体或修改 ledger。
+
+例如，第二条预算命令只统计最近启动的 10 次 Pi 运行。筛选先精确匹配 `run.started` 中的适配器名称，再按账本顺序取最近 N 次启动。未结束的运行占用名额并在明细中显示，历史均值只计已结束的运行。明细仍按运行 ID 排序。筛选前会校验完整账本的哈希链。
 
 ### 命令面约定（0.4.0）
 
@@ -250,7 +253,7 @@ evofence report reports/evolution.xml --format junit
 
 ### DeepSeek Harness Cordis 插件
 
-Cordis 插件 `evofence-cordis-runtime` 支持 DeepSeek Harness `>=0.2.2-rc.5`，要求 Node `>=24.9.0`。插件基于 `evofence/hosts/dsh` 把原生 DSH agent/session 绑定到 EvoFence 会话服务。构建后可从当前 checkout 挂载本地 bundle。[集成指南](integrations/deepseek-harness/README.md)
+Cordis 插件 `evofence-cordis-runtime` 支持 DeepSeek Harness `>=0.2.2-rc.5`，要求 Node `>=24.9.0`。插件基于 `evofence/hosts/dsh` 把原生 DSH agent/session 绑定到 EvoFence 会话服务。构建后可从当前 checkout 挂载本地 bundle。[集成指南](integrations/deepseek-harness/README.md) · [原生会话验证版本 0.3.0-rc.4 和 0.2.2-rc.5](integrations/deepseek-harness/VERSION-MATRIX.md)
 
 ```sh
 npm run build
@@ -259,7 +262,7 @@ dsh --profile web --dump-config
 dsh --profile web
 ```
 
-插件需要 `tools`、`agents` 和 `sessionProjections`，会注册 `evofence_status`、`evofence_continue`、`evofence_pause`、`evofence_resume`、`evofence_reconcile` 和 `evofence_evaluate`。要接管会话，提供符合 `DshComposition` 的 `evofenceRuntime` 服务，并通过 `sessionFor(agent)` 明确委托目标会话。内核策略、预算预留、claim 与独立评估由组合服务注入。[组合契约](src/hosts/dsh/types.ts) · [DSH 插件打包说明](https://deepseek-harness.github.io/deepseek-harness/en/develop/basic/publish)
+在配置输出中确认出现 `evofence-cordis-runtime`。插件激活需要 `tools`、`agents`、`sessionProjections` 和额外注入的 `evofenceRuntime`。激活后注册 `evofence_status`、`evofence_continue`、`evofence_pause`、`evofence_resume`、`evofence_reconcile` 和 `evofence_evaluate`。要接管会话，提供符合 `DshComposition` 的 `evofenceRuntime` 服务，并通过 `sessionFor(agent)` 明确委托目标会话。内核策略、预算预留、claim 与独立评估由组合服务注入。[组合契约](src/hosts/dsh/types.ts) · [DSH 插件打包说明](https://deepseek-harness.github.io/deepseek-harness/en/develop/basic/publish)
 
 实验清单示例：
 
@@ -317,7 +320,7 @@ npm pack --dry-run   # 查看发布内容
 
 源码是 TypeScript（`src/**/*.ts`）。运行时入口与发布产物只有 `dist/`：`package.json` 的 `bin.evofence` 指向 `dist/cli.js`，`exports["."]` 与 `types` 指向 `dist/index.js` / `dist/index.d.ts`。`files` 只发布 `dist/`、`templates/`、`README.md`、`README.en.md`、`CHANGELOG.md`、`LICENSE` 和 `docs/pi-tool-strategy.md`。测试直接从 `dist/**` import（ADR-0004），所以 `npm test` 一定先构建；改完源码请重新 `npm run build`，不要把过期的 `dist/` 结果当成测试结论。
 
-`npm test` 显式限定为 `node --test "test/**/*.test.*"`，不会在本地拾取被 Git 忽略的 `experiments/capability/check.test.mjs`。`npm run check:core-imports` 现在是 `check` 与 CI 的一部分：39 条既有 I08 诊断记在 shrink-only 基线里，新增诊断即失败、基线项消失也失败。`npm run check:skips` 断言跳过声明与 runner 实际跳过的用例身份——真实 Pi/DSH 用例在所有 CI 腿上都跳过（原生包未安装），所以绿 CI 不代表宿主覆盖；该检查由 `scripts/verify-ci-environment.mjs --skips` 承载。`npm run check:gate-parity` 保证 CI 与 publish 工作流步骤都与检查门禁保持一致，并要求两个 workflow 声明超时。
+`npm test` 显式限定为 `node --test "test/**/*.test.*"`，不会在本地拾取被 Git 忽略的 `experiments/capability/check.test.mjs`。`npm run check:core-imports` 现在是 `check` 与 CI 的一部分：诊断基线只允许收缩，新增诊断即失败、基线项消失也失败。`npm run check:skips` 断言跳过声明与 runner 实际跳过的用例身份——真实 Pi/DSH 用例在所有 CI 腿上都跳过（原生包未安装），所以绿 CI 不代表宿主覆盖；该检查由 `scripts/verify-ci-environment.mjs --skips` 承载。`npm run check:gate-parity` 保证 CI 与 publish 工作流步骤都与检查门禁保持一致，并要求两个 workflow 声明超时。
 
 消费者拿到类型的方式：`import { runEvolution, Ledger } from 'evofence'` 由 `exports["."].types` 解析到 `dist/index.d.ts`；公共 API 就是 `src/index.ts` 重新导出的那些符号（这里不写死数量，避免每次新增导出都漂一次）。`npm pack --dry-run` 可确认 tarball 内只有 dist 形态。
 

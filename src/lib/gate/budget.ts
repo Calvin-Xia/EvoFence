@@ -7,15 +7,7 @@
  * (`src/lib/exec/budget.ts`, `src/lib/exec/runner-budgeted.ts`) and is deliberately NOT
  * duplicated here.
  *
- * WIRING STATUS (fix batch R2 · review F3) — read this before trusting a test against this file:
- *   - WIRED: the primitives below (`USD_MICROS`, `parseNumericBudget`, `usdToMicros`,
- *     `usdFromMicros`) ARE on the production path. `src/lib/exec/budget.ts` re-exports them and
- *     `runner-preflight.ts` / `runner-budgeted.ts` / `runner-run.ts` call them.
- *   - NOT WIRED: `evaluateBudgetGate` (and the other `evaluate*Gate` / verdict entry points) has
- *     no production caller today. Production decisions are taken by the accounting functions in
- *     `src/lib/exec/budget.ts` (`recordTokenUsage` / `recordCostUsage`) and the pre-invocation
- *     allowance check in `src/lib/exec/runner-budgeted.ts`.
- *   See the WIRING STATUS block in `./index.ts` for the whole domain and the tests that pin it.
+ * The production runner checks these thresholds before each adapter invocation.
  *
  * Ported verbatim from 0.3.0:
  *   - `parseNumericBudget` (`src/lib/runner.js:33-39`): `INVALID_BUDGET` / `BUDGET_ABOVE_POLICY`.
@@ -52,11 +44,21 @@ export function parseNumericBudget(value: unknown, ceiling: number, name: string
 
 /** Convert a finite, non-negative USD amount to micro-dollars without float arithmetic. */
 export function usdToMicros(value: unknown, rounding: 'floor' | 'ceil' = 'floor'): UsdMicros {
+  return convertUsd(value, rounding, {
+    invalid: 'USD amounts must be finite and non-negative.',
+    decimal: 'USD amount could not be represented as a decimal.',
+    range: 'USD amount exceeds EvoFence safe accounting range.',
+  });
+}
+
+/** Keep decimal arithmetic identical across callers while preserving their diagnostic text. */
+export function convertUsd(value: unknown, rounding: 'floor' | 'ceil',
+  messages: { invalid: string; decimal: string; range: string }): UsdMicros {
   if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
-    throw new EvoFenceError('INVALID_BUDGET', 'USD amounts must be finite and non-negative.');
+    throw new EvoFenceError('INVALID_BUDGET', messages.invalid);
   }
   const match = value.toString().toLowerCase().match(/^(\d+)(?:\.(\d*))?(?:e([+-]?\d+))?$/);
-  if (!match) throw new EvoFenceError('INVALID_BUDGET', 'USD amount could not be represented as a decimal.');
+  if (!match) throw new EvoFenceError('INVALID_BUDGET', messages.decimal);
   const fraction = match[2] ?? '';
   const digits = BigInt(`${match[1]}${fraction}`);
   if (digits === 0n) return 0;
@@ -70,7 +72,7 @@ export function usdToMicros(value: unknown, rounding: 'floor' | 'ceil' = 'floor'
     if (rounding === 'ceil' && digits % divisor !== 0n) micros += 1n;
   }
   if (micros > BigInt(Number.MAX_SAFE_INTEGER)) {
-    throw new EvoFenceError('INVALID_BUDGET', 'USD amount exceeds EvoFence safe accounting range.');
+    throw new EvoFenceError('INVALID_BUDGET', messages.range);
   }
   return Number(micros);
 }
